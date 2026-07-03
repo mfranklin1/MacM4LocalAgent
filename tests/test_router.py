@@ -247,13 +247,19 @@ def test_pre_call_rewrites_hybrid_auto(router: SizeBasedRouter) -> None:
 
 
 def test_pre_call_does_not_touch_explicit_model(router: SizeBasedRouter) -> None:
+    """Explicit model selections are never REROUTED. They are, however,
+    LABELED: universal attribution stamps `direct:<model>` (plus
+    route_decision, which lets _annotate_router_fallback detect router
+    fallbacks on direct calls too) so no ledger row is anonymous."""
     data: dict[str, Any] = {
         "model": "claude-code",
         "messages": [{"role": "user", "content": "hello"}],
     }
     new = asyncio.run(router.async_pre_call_hook(None, None, data, "completion"))
     assert new["model"] == "claude-code"
-    assert "metadata" not in new or "route_decision" not in new.get("metadata", {})
+    meta = new.get("metadata", {})
+    assert meta.get("route_reason") == "direct:claude-code"
+    assert meta.get("route_decision") == "claude-code"
 
 
 # ---- gpt-* prefix strip (Cursor-friendly aliases) ----------------------------

@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **Every ledger row now carries a route_reason** — direct model calls
+  (context janitor, IDE side-features, scripts) previously landed with an
+  empty reason, making recurring mystery traffic unattributable (observed
+  2026-07-02: unexplained ~1.7K-token local-long calls evicting the 103K
+  KV prefix after every Cline turn). Reason-less requests are labeled
+  `direct:<model>`, enriched with the `X-LLM-Intent` request header when
+  the caller self-identifies (the Cline janitor sends `context-janitor`),
+  else with the caller's User-Agent. `route_decision` is stamped too, so
+  router-fallback annotation now covers direct calls.
 - **Retry rescue: a timed-out local turn is answered by Claude, never
   retried locally** — Cline aborts an unanswered call at ~300s and
   silently retries the identical payload; the abandoned attempt kept
