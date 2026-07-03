@@ -130,7 +130,7 @@ Cline resends the full message history plus its tool schema every turn, so
 a long-running task grows monotonically toward local-long's `num_ctx`
 (131K). Crossing it forces an Ollama context shift, invalidates the prefix
 KV cache, and turns the next prefill into a cold reprocess that cannot
-finish inside any sane timeout. Three layers prevent that:
+finish inside any sane timeout. Four layers prevent that:
 
 1. **Saturation guard (pre-dispatch).** `decide_tier_cline` escalates to
    `claude-code` when `max(full-request estimate, last real prompt size
@@ -142,17 +142,32 @@ finish inside any sane timeout. Three layers prevent that:
    size, the very next turn routes local again. `[local]`-tagged tasks are
    never escalated — the explicit opt-out accepts the risk.
 
-2. **`local-long → claude-code` fallback (post-failure).** Anything that
-   still fails locally — cold-cache prefill slower than `request_timeout`,
-   an Ollama crash mid-task — gets a Claude answer instead of a 500.
+2. **Retry rescue (pre-dispatch).** Cline aborts an unanswered call
+   client-side at ~300s and silently retries the identical payload.
+   LiteLLM cannot cancel an upstream call that is still prefilling (no
+   chunks flow, so the disconnect is only observed at first write), so
+   the abandoned attempt keeps grinding Ollama's single cache slot while
+   the retry queues behind it. The router ledgers every local Cline
+   dispatch (`_note_dispatch`) and marks it answered in `_record`; a
+   dispatch whose predecessor went unanswered inside the 15-minute
+   window routes to `claude-code` (`cline+retry-rescue` reason). Local
+   gets one full attempt per turn; a timed-out GPU request is never
+   retried locally. Not sticky — the next completed turn returns the
+   task to local. Kill switch: `ROUTER_RETRY_RESCUE=0`. `[local]` tags
+   still win.
+
+3. **`local-long → claude-code` fallback (post-failure).** Anything that
+   still fails locally while the client is connected — an Ollama crash
+   mid-task, a non-timeout 5xx — gets a Claude answer instead of a 500.
    `claude-code` is tool-native and 200K-window, so the request survives
    the hop. Mirrored for the `gpt-` aliases.
 
-3. **`num_retries: 0` + `request_timeout: 480`.** Fallbacks replace
-   retries: retrying a timed-out local call just burned the timeout twice
-   before the client saw anything. 480s gives a legitimate cold prefill
-   (~100K context after an Ollama restart) room to finish before the
-   fallback fires.
+4. **`num_retries: 0` + `request_timeout: 330` (GPU protection).**
+   Fallbacks replace retries: retrying a timed-out local call just
+   burned the timeout twice before the client saw anything. And because
+   Cline hangs up at ~300s, any request still open past ~310s is serving
+   a disconnected client — 330 kills the zombie ~30s after the abort and
+   frees the GPU for the (Claude-rescued) retry.
 
 ## Offline mode
 

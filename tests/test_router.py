@@ -468,13 +468,18 @@ def _cline_msgs(task: str, *extra: dict[str, Any]) -> list[dict[str, Any]]:
 
 @pytest.fixture(autouse=True)
 def _clear_sticky():
-    """Stickiness leaks between tests because it's module-level state.
-    Clear before AND after each test so we don't accidentally route a
-    later test to claude because an earlier test marked the same task
+    """Stickiness and the retry-rescue dispatch ledger leak between
+    tests because they're module-level state. Clear before AND after
+    each test so we don't accidentally route a later test to claude
+    because an earlier test marked (or dispatched) the same task
     fingerprint."""
+    import router.route_by_size as _rrs
+
     _sticky_escalations.clear()
+    _rrs._TASK_LAST_DISPATCH.clear()
     yield
     _sticky_escalations.clear()
+    _rrs._TASK_LAST_DISPATCH.clear()
 
 
 def test_extract_user_task_pulls_text_from_envelope() -> None:

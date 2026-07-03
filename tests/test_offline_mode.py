@@ -39,13 +39,18 @@ from router.route_by_size import (
 
 @pytest.fixture(autouse=True)
 def _isolated_offline_state() -> None:
-    """Clear module-local caches (probe result, one-time-warned) so
-    each test starts from a clean slate. Autouse because every test
-    in this file depends on it -- forgetting to clear leaks state
-    between tests and produces order-dependent failures."""
+    """Clear module-local caches (probe result, one-time-warned, and the
+    router's retry-rescue dispatch ledger) so each test starts from a
+    clean slate. Autouse because every test in this file depends on it --
+    forgetting to clear leaks state between tests and produces
+    order-dependent failures."""
+    import router.route_by_size as _rrs
+
     reset_state_for_tests()
+    _rrs._TASK_LAST_DISPATCH.clear()
     yield
     reset_state_for_tests()
+    _rrs._TASK_LAST_DISPATCH.clear()
 
 
 @pytest.fixture

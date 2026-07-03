@@ -638,6 +638,69 @@ def _note_real_usage(task_id: str | None, prompt_tokens: int) -> None:
         _TASK_REAL_USAGE[task_id] = (now, prompt_tokens)
 
 
+# ----- Retry rescue ----------------------------------------------------------
+#
+# Cline aborts an unanswered API call client-side at ~300s and silently
+# retries the identical payload. LiteLLM cannot cancel a request that is
+# still prefilling (no chunks flow, so the disconnect is only noticed at
+# first write), so the abandoned attempt grinds Ollama's single cache slot
+# until request_timeout while the retry queues behind it -- observed
+# 2026-07-02 as a repeating 5-8 GPU-minute loop per turn. The local->claude
+# fallback never fires for these because the client is gone before the
+# proxy times out.
+#
+# Rescue rule: a Cline dispatch whose task has a PRIOR dispatch that never
+# completed (within the window) is a retry of a hung attempt -- route it to
+# claude-code instead of re-entering the same wall. Local gets one full
+# attempt per turn; the retry gets a fast Claude answer while the zombie's
+# prefill warms the cache for future local turns. Dispatches are noted in
+# decide_tier_cline, completions in _record (same fingerprint keyspace as
+# the real-usage map). Disable with ROUTER_RETRY_RESCUE=0.
+_TASK_LAST_DISPATCH: dict[str, tuple[float, bool]] = {}  # fp -> (ts, completed)
+_TASK_DISPATCH_LOCK = threading.Lock()
+_RETRY_RESCUE_WINDOW_SECONDS = 15 * 60
+
+
+def _note_dispatch(task_id: str | None) -> None:
+    """Record that a routing decision was just made for this task."""
+    if not task_id:
+        return
+    now = time.time()
+    with _TASK_DISPATCH_LOCK:
+        expired = [
+            k
+            for k, (ts, _) in _TASK_LAST_DISPATCH.items()
+            if now - ts > _RETRY_RESCUE_WINDOW_SECONDS
+        ]
+        for k in expired:
+            _TASK_LAST_DISPATCH.pop(k, None)
+        _TASK_LAST_DISPATCH[task_id] = (now, False)
+
+
+def _note_completion(task_id: str | None) -> None:
+    """Mark the task's most recent dispatch as answered."""
+    if not task_id:
+        return
+    with _TASK_DISPATCH_LOCK:
+        entry = _TASK_LAST_DISPATCH.get(task_id)
+        if entry is not None:
+            _TASK_LAST_DISPATCH[task_id] = (entry[0], True)
+
+
+def _should_retry_rescue(task_id: str | None) -> bool:
+    """True when this dispatch follows an unanswered dispatch of the same
+    task inside the rescue window -- i.e. the client gave up and retried."""
+    if not task_id or not _control_flag("ROUTER_RETRY_RESCUE", "1"):
+        return False
+    now = time.time()
+    with _TASK_DISPATCH_LOCK:
+        entry = _TASK_LAST_DISPATCH.get(task_id)
+        if entry is None:
+            return False
+        ts, completed = entry
+        return not completed and now - ts <= _RETRY_RESCUE_WINDOW_SECONDS
+
+
 def _last_real_usage(task_id: str | None) -> int:
     """Latest upstream-reported prompt size for a task, or 0 if unknown
     or expired."""
@@ -1098,6 +1161,23 @@ def decide_tier_cline(
     messages: Iterable[dict[str, Any]] | None,
     request_data: dict[str, Any] | None = None,
 ) -> tuple[str, str, int]:
+    """Cline-aware tier decision plus dispatch ledgering for retry
+    rescue. Local-tier decisions are noted as dispatches; `_record`
+    marks them answered on success. Claude-tier decisions are NOT
+    ledgered -- an unanswered Claude turn isn't the GPU-queue failure
+    mode the rescue exists for, and ledgering it would misfire the
+    rescue on the turn after a saturation escalation."""
+    decision = _decide_tier_cline_impl(messages, request_data)
+    task = _extract_user_task(messages)
+    if task is not None and _is_local_model_name(decision[0]):
+        _note_dispatch(_task_fingerprint(task))
+    return decision
+
+
+def _decide_tier_cline_impl(
+    messages: Iterable[dict[str, Any]] | None,
+    request_data: dict[str, Any] | None = None,
+) -> tuple[str, str, int]:
     """Cline-aware tier decision. Returns (model, reason, task_tokens).
 
     The third element is an APPROXIMATE token count of the user's
@@ -1118,6 +1198,12 @@ def decide_tier_cline(
     task_tokens = max(1, len(task) // 4)
     fingerprint = _task_fingerprint(task)
     offline_now = is_offline()
+
+    # Whether the PREVIOUS local dispatch of this task went unanswered
+    # (client aborted and retried). Consumed below the user-override
+    # tiers. Only local dispatches are ledgered -- see decide_tier_cline's
+    # wrapper -- so Claude-routed turns never trip this.
+    rescue_pending = _should_retry_rescue(fingerprint)
 
     sticky_reason = _check_sticky(fingerprint)
     if sticky_reason is not None:
@@ -1188,6 +1274,30 @@ def decide_tier_cline(
             )
         _mark_sticky(fingerprint, why)
         return ("claude-code", f"cline+task({fingerprint}): {why}", task_tokens)
+
+    # Retry rescue: this dispatch follows an unanswered dispatch of the
+    # same task -- the client hit its own timeout and silently retried
+    # the identical payload. Re-entering local would queue behind the
+    # abandoned attempt still grinding the single Ollama cache slot and
+    # almost certainly time out the same way; answer the retry from
+    # Claude instead. Not sticky -- once a local attempt completes, the
+    # dispatch ledger shows completed=True and routing returns local.
+    # Sits BELOW the [local]/[model] override tiers (user pins win) and
+    # ABOVE saturation (more specific reason for the same destination).
+    if rescue_pending:
+        if offline_now:
+            return (
+                DEFAULT_OFFLINE_FALLBACK,
+                f"cline+offline-downgrade({fingerprint}): {offline_reason()}; "
+                f"would have been: retry-rescue",
+                task_tokens,
+            )
+        return (
+            "claude-code",
+            f"cline+retry-rescue({fingerprint}): previous dispatch "
+            f"unanswered within {_RETRY_RESCUE_WINDOW_SECONDS}s",
+            task_tokens,
+        )
 
     # Context saturation check. Cline accumulates the full message
     # history (system prompt + every tool result + every assistant
@@ -1890,6 +2000,8 @@ class SizeBasedRouter(_LiteLLMCustomLogger):
         # Feed the real prompt size back to the saturation guard so the
         # next turn of this task routes on ground truth, not the estimate.
         _note_real_usage(task_id, in_tok)
+        # Mark the dispatch answered so the next turn isn't retry-rescued.
+        _note_completion(task_id)
 
         self._conn.execute(
             """
