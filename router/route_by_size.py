@@ -187,6 +187,44 @@ _apikey_health_cache: dict[str, Any] = {"available": False, "expires_at": 0.0}
 _APIKEY_HEALTH_TTL = 30.0
 
 
+def _attribute_request(data: dict[str, Any]) -> None:
+    """Guarantee every request carries a route_reason.
+
+    hybrid-auto traffic is labeled by the routing decision; everything
+    else (direct model calls: the context janitor, IDE side-features,
+    scripts) historically landed in the ledger with an EMPTY reason, so
+    recurring mystery calls could not be attributed (observed 2026-07-02:
+    unexplained ~1.7K-token local-long calls evicting the 103K KV prefix
+    after every Cline turn, and janitor rows indistinguishable from them).
+
+    Label construction for reason-less requests:
+      - `intent:<X-LLM-Intent>` when the caller self-identifies via the
+        X-LLM-Intent request header (clients SHOULD send it; the Cline
+        janitor sends `context-janitor`).
+      - `direct:<model>` always; plus `ua=<User-Agent>` when available,
+        so unknown callers name themselves in the ledger.
+    Never raises; never overwrites an existing reason."""
+    try:
+        meta = data.setdefault("metadata", {})
+        if meta.get("route_reason"):
+            return
+        psr = data.get("proxy_server_request")
+        headers = psr.get("headers") if isinstance(psr, dict) else None
+        if not isinstance(headers, dict):
+            headers = {}
+        reason = f"direct:{data.get('model', '?')}"
+        intent = str(headers.get("x-llm-intent", "")).strip()
+        ua = str(headers.get("user-agent", "")).strip()
+        if intent:
+            reason = f"intent:{intent[:60]} | {reason}"
+        elif ua:
+            reason = f"{reason} | ua={ua[:60]}"
+        meta["route_reason"] = reason
+        meta.setdefault("route_decision", data.get("model"))
+    except Exception as e:
+        print(f"[router] _attribute_request error: {e}", file=sys.stderr)
+
+
 def _escalation_choice(data: dict[str, Any]) -> str:
     """The validated escalation choice from the request headers.
 
@@ -1808,6 +1846,12 @@ class SizeBasedRouter(_LiteLLMCustomLogger):
                     pre_first_role=pre_first_role,
                     post_first_role=((data.get("messages") or [{}])[0] or {}).get("role"),
                 )
+
+            # Every request leaves the hook with a route_reason: routing
+            # stamped one for hybrid-auto traffic; this labels the rest
+            # (direct model calls) with intent header / user-agent so no
+            # ledger row is ever anonymous.
+            _attribute_request(data)
 
             # Register this call as in-flight so the dashboard can show
             # it. Done last in pre-call so the model/tier we record is
