@@ -29,12 +29,19 @@ _SAT_LIMIT = int(ROUTE_LONG_MAX * 0.85)
 
 
 def _big_tools() -> list[dict[str, Any]]:
+    """A tools payload that crosses BOTH the saturation limit and the
+    big-escalation token threshold. Sized against the larger of the two:
+    CI runs `make detect`, whose small-runner hardware writes a small
+    ROUTE_LONG_MAX -- a payload sized only off _SAT_LIMIT saturates but
+    stays under _BIG_ESCALATION_TOKENS there, so the upgrade never fires
+    (the exact way these tests first failed on CI)."""
+    target = max(_SAT_LIMIT, rrs._BIG_ESCALATION_TOKENS) + 2000
     return [
         {
             "type": "function",
             "function": {
                 "name": "t",
-                "description": "d" * (int(_SAT_LIMIT * 3.6) + 40),
+                "description": "d" * int(target * 3.6),
                 "parameters": {},
             },
         }
