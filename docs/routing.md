@@ -10,7 +10,8 @@ This page documents the rules and shows worked examples.
 
 | Signal            | Source                                  | Notes                                       |
 | ----------------- | --------------------------------------- | ------------------------------------------- |
-| Estimated tokens  | concatenated `messages[*].content`      | `chars / 3.6` heuristic, fast and good enough |
+| Estimated tokens  | `messages[*].content` + assistant `tool_calls` arguments + the top-level `tools` schema array | `chars / 3.6` heuristic, fast and good enough |
+| Real prompt size  | `usage.prompt_tokens` reported by the previous response of the same task | Floors the estimate in the saturation guard (see below) |
 | Complexity flag   | `router/complexity_classifier.py`       | Regex match on architectural / multi-file language |
 | Explicit override | `[claude]` or `[local]` tag in prompt   | User wins                                   |
 
@@ -111,6 +112,47 @@ by sampling our own LiteLLM logs.
 
 If you want exact counts, swap in `tiktoken` inside `_estimate_tokens` —
 the rest of the routing logic stays the same.
+
+### What gets counted
+
+`_collect_text` walks `messages[*].content` (string bodies and `text`
+parts) **and assistant `tool_calls` arguments** — for an agent harness the
+arguments carry whole file bodies. `_estimate_request_tokens` additionally
+counts the top-level `tools` definition array, which lives outside
+`messages`: Cline resends its complete tool schema (~75K tokens) on every
+call. Skipping those two was the 2026-07-02 incident — a 105K-token
+request estimated as 21K sailed past every guard and died at local-long's
+131K `num_ctx` wall in a 6-minute-per-attempt timeout loop.
+
+## Context saturation & failover
+
+Cline resends the full message history plus its tool schema every turn, so
+a long-running task grows monotonically toward local-long's `num_ctx`
+(131K). Crossing it forces an Ollama context shift, invalidates the prefix
+KV cache, and turns the next prefill into a cold reprocess that cannot
+finish inside any sane timeout. Three layers prevent that:
+
+1. **Saturation guard (pre-dispatch).** `decide_tier_cline` escalates to
+   `claude-code` when `max(full-request estimate, last real prompt size
+   for this task)` exceeds `ROUTER_SATURATION_FRACTION` (default 0.85) of
+   `ROUTE_LONG_MAX`. The real-size floor comes from `usage.prompt_tokens`
+   of the task's previous response, recorded in `_record` — the estimator
+   can only drift low, so ground truth wins. The decision is re-derived
+   every turn (never sticky): when a Cline condense shrinks the reported
+   size, the very next turn routes local again. `[local]`-tagged tasks are
+   never escalated — the explicit opt-out accepts the risk.
+
+2. **`local-long → claude-code` fallback (post-failure).** Anything that
+   still fails locally — cold-cache prefill slower than `request_timeout`,
+   an Ollama crash mid-task — gets a Claude answer instead of a 500.
+   `claude-code` is tool-native and 200K-window, so the request survives
+   the hop. Mirrored for the `gpt-` aliases.
+
+3. **`num_retries: 0` + `request_timeout: 480`.** Fallbacks replace
+   retries: retrying a timed-out local call just burned the timeout twice
+   before the client saw anything. 480s gives a legitimate cold prefill
+   (~100K context after an Ollama restart) room to finish before the
+   fallback fires.
 
 ## Offline mode
 
