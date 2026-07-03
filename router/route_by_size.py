@@ -1379,10 +1379,15 @@ def _decide_tier_cline_impl(
     # full-context claude-code calls.
     #
     # Threshold rationale:
-    #   - Default 0.85 of ROUTE_LONG_MAX (default 128K), so ~108800.
-    #   - Local-long's actual num_ctx is 131K but model quality drops
-    #     visibly past ~70% (the ContextManager truncation threshold
-    #     on the Cline side, separately).
+    #   - Default 0.76 of ROUTE_LONG_MAX (131072), so ~99600 -- "switch
+    #     to Claude at around 100K". Sized from the 2026-07-02 cold-
+    #     prefill benchmark: full-window (131K) cold prefill measured
+    #     786s at 167 tok/s full-depth average -- no sane timeout covers
+    #     it. At ~100K a worst-case cold start is ~600s, inside one
+    #     request_timeout (750s) window, so the largest request we ever
+    #     route locally is guaranteed cold-startable.
+    #   - (Was 0.85/~111K: survivable warm, but a cold start at that
+    #     size needed ~670s prefill plus generation -- too tight.)
     #   - Override with ROUTER_SATURATION_FRACTION env var.
     #
     # Two sizing sources, take the max:
@@ -1404,7 +1409,7 @@ def _decide_tier_cline_impl(
     last_real = _last_real_usage(fingerprint)
     effective_tokens = max(full_request_tokens, last_real)
     saturation_fraction = float(
-        os.environ.get("ROUTER_SATURATION_FRACTION", "0.85")
+        os.environ.get("ROUTER_SATURATION_FRACTION", "0.76")
     )
     saturation_limit = int(ROUTE_LONG_MAX * saturation_fraction)
     if effective_tokens > saturation_limit:

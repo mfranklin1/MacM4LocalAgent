@@ -41,7 +41,7 @@ from router.route_by_size import (
 _CLINE_SYSTEM = "You are Cline, a highly skilled software engineer."
 
 # The saturation limit the guard derives (85% of ROUTE_LONG_MAX by default).
-_SAT_LIMIT = int(ROUTE_LONG_MAX * 0.85)
+_SAT_LIMIT = int(ROUTE_LONG_MAX * 0.76)  # keep in sync with ROUTER_SATURATION_FRACTION default
 
 
 def _chars_for_tokens(tokens: int) -> int:
