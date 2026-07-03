@@ -62,6 +62,10 @@ def _clean_module_state(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
 def test_dispatch_then_completion_roundtrip() -> None:
     _note_dispatch("fp-a")
+    # One unanswered dispatch: local deserves a second attempt (the
+    # killed attempt's prefill survives in Ollama's slot cache).
+    assert _should_retry_rescue("fp-a") is False
+    _note_dispatch("fp-a")
     assert _should_retry_rescue("fp-a") is True
     _note_completion("fp-a")
     assert _should_retry_rescue("fp-a") is False
@@ -76,18 +80,19 @@ def test_should_retry_rescue_unknown_or_empty_task() -> None:
 
 def test_should_retry_rescue_expires_after_window() -> None:
     stale = time.time() - rrs._RETRY_RESCUE_WINDOW_SECONDS - 5
-    rrs._TASK_LAST_DISPATCH["fp-old"] = (stale, False)
+    rrs._TASK_LAST_DISPATCH["fp-old"] = (stale, False, 5)
     assert _should_retry_rescue("fp-old") is False
 
 
 def test_note_dispatch_sweeps_expired_entries() -> None:
     stale = time.time() - rrs._RETRY_RESCUE_WINDOW_SECONDS - 5
-    rrs._TASK_LAST_DISPATCH["fp-old"] = (stale, False)
+    rrs._TASK_LAST_DISPATCH["fp-old"] = (stale, False, 5)
     _note_dispatch("fp-new")
     assert "fp-old" not in rrs._TASK_LAST_DISPATCH
 
 
 def test_kill_switch_disables_rescue(monkeypatch: pytest.MonkeyPatch) -> None:
+    _note_dispatch("fp-b")
     _note_dispatch("fp-b")
     monkeypatch.setenv("ROUTER_RETRY_RESCUE", "0")
     assert _should_retry_rescue("fp-b") is False
@@ -101,9 +106,14 @@ def test_retry_of_unanswered_dispatch_routes_to_claude() -> None:
     msgs = _cline_msgs(task)
 
     model, reason, _ = decide_tier_cline(msgs)
-    assert model == "local-long"  # first attempt: local gets its fair shot
+    assert model == "local-long"  # attempt 1: local gets its fair shot
 
-    # No completion recorded -> the client must have given up and retried.
+    # Attempt 2 (client retried): STILL local -- the killed attempt's
+    # prefill survives in the slot cache, so the retry resumes it.
+    model, reason, _ = decide_tier_cline(msgs)
+    assert model == "local-long", reason
+
+    # Attempt 3 (two consecutive unanswered): rescue to Claude.
     model, reason, _ = decide_tier_cline(msgs)
     assert model == "claude-code"
     assert "retry-rescue" in reason
@@ -129,7 +139,8 @@ def test_rescue_is_not_sticky() -> None:
     fingerprint = _task_fingerprint(task)
 
     decide_tier_cline(msgs)  # attempt 1: local, unanswered
-    model, _, _ = decide_tier_cline(msgs)  # retry: rescued
+    decide_tier_cline(msgs)  # attempt 2: local second chance, unanswered
+    model, _, _ = decide_tier_cline(msgs)  # attempt 3: rescued
     assert model == "claude-code"
     _note_completion(fingerprint)  # the Claude answer lands
 
@@ -144,6 +155,7 @@ def test_local_tag_beats_rescue() -> None:
     msgs = _cline_msgs(task)
 
     decide_tier_cline(msgs)  # unanswered dispatch
+    decide_tier_cline(msgs)  # second unanswered dispatch
     model, reason, _ = decide_tier_cline(msgs)
     assert model == "local-long"
     assert "[local]" in reason
