@@ -80,6 +80,18 @@ def _clean_module_state(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
 
 def _with_api_key(monkeypatch: pytest.MonkeyPatch, available: bool) -> None:
+    """Make _api_key_available deterministic. Prime the TTL cache the real
+    implementation consults first (works even if the function reference
+    is bound differently in some environments -- a plain setattr stub
+    proved flaky on CI) AND stub the function as belt-and-braces."""
+    import time as _time
+
+    monkeypatch.setattr(
+        rrs,
+        "_apikey_health_cache",
+        {"available": available, "expires_at": _time.monotonic() + 3600},
+    )
+
     async def _stub() -> bool:
         return available
 
