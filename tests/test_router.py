@@ -609,20 +609,24 @@ def test_decide_tier_cline_below_saturation_threshold_stays_local(
     assert tier == "local-long"
 
 
-def test_decide_tier_cline_saturation_marks_sticky(
+def test_decide_tier_cline_saturation_does_not_mark_sticky(
     heuristic_only_estimator,
 ) -> None:
-    """A saturation-triggered escalation must mark the task fingerprint
-    sticky so subsequent turns don't bounce back to local-long once
-    truncation reduces the request size."""
+    """Saturation escalation is re-derived per turn from current size
+    (estimate floored by the last upstream-reported prompt_tokens), NOT
+    sticky-pinned: pinning kept a task on Claude for 30 minutes even
+    after a Cline condense brought it back under the local ceiling.
+    Bounce-back is prevented by the real-usage floor instead -- the
+    reported size stays high until a condense actually shrinks it.
+    See tests/test_saturation_guard.py for the floor behavior."""
     from router.route_by_size import _check_sticky, _task_fingerprint
 
     task = "Add a single-line comment to main.py"
     msgs = _padded_cline_msgs(task, target_fraction=0.88)
-    decide_tier_cline(msgs)
-    sticky = _check_sticky(_task_fingerprint(task))
-    assert sticky is not None
-    assert "saturation" in sticky
+    model, reason, _ = decide_tier_cline(msgs)
+    assert model == "claude-code"
+    assert "saturation" in reason
+    assert _check_sticky(_task_fingerprint(task)) is None
 
 
 def test_decide_tier_cline_saturation_respects_local_override(

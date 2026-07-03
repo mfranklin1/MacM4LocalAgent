@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Context-saturation guard actually fires now** — request sizing counts
+  assistant `tool_calls` arguments (`_collect_text`) and the top-level
+  `tools` definition array (`_estimate_request_tokens`). Cline resends its
+  full tool schema (~75K tokens) every call, so the messages-only estimate
+  undercounted a 105K-token request as 21K; the 85%-of-ceiling escalation
+  never fired and local-long died at the 131K `num_ctx` wall in a
+  6-minute-per-attempt timeout loop (observed 2026-07-02).
+- **Real-usage floor** — the saturation guard floors the estimate with the
+  latest `usage.prompt_tokens` the upstream reported for the same task
+  (fed from `_record`), so estimator drift can never under-route twice.
+- **`local-long → claude-code` fallback** — a local turn that still fails
+  (cold-cache prefill slower than `request_timeout`, Ollama crash) gets a
+  Claude answer instead of a 500 with "No fallback model group found".
+  Mirrored as `gpt-local-long → gpt-claude-code`.
+- **Ghost rows in the dashboard Active panel** — `_flush_active` sweeps
+  TTL-expired in-flight entries; failure paths that skip both LiteLLM
+  hooks (timeout-then-exhausted-fallback) left rows in `active.json` until
+  the next proxy restart.
+
+### Changed
+- **Saturation escalation is re-derived per turn** instead of
+  sticky-pinned for 30 minutes: after a Cline condense shrinks the
+  context back under the local ceiling, the next turn routes local again.
+  Bounce-back is prevented by the real-usage floor, not by pinning.
+- `router_settings.num_retries` 1 → 0 — fallbacks are the recovery path;
+  retrying a timed-out local call burned the full timeout twice before
+  the client saw an error.
+- `litellm_settings.request_timeout` 360 → 480 so a legitimate cold-cache
+  prefill (~100K context after an Ollama restart) can finish before the
+  fallback fires. See
+  [docs/routing.md](docs/routing.md#context-saturation--failover).
+
 ### Added
 - **Thinking mode** — the router now streams a live reasoning trace into
   the harness (Cline) for both tiers instead of an empty "thinking" tag.
