@@ -130,7 +130,7 @@ Cline resends the full message history plus its tool schema every turn, so
 a long-running task grows monotonically toward local-long's `num_ctx`
 (131K). Crossing it forces an Ollama context shift, invalidates the prefix
 KV cache, and turns the next prefill into a cold reprocess that cannot
-finish inside any sane timeout. Four layers prevent that:
+finish inside any sane timeout. Five layers prevent that:
 
 1. **Saturation guard (pre-dispatch).** `decide_tier_cline` escalates to
    `claude-code` when `max(full-request estimate, last real prompt size
@@ -142,7 +142,12 @@ finish inside any sane timeout. Four layers prevent that:
    size, the very next turn routes local again. `[local]`-tagged tasks are
    never escalated — the explicit opt-out accepts the risk.
 
-2. **Retry rescue (pre-dispatch).** Cline aborts an unanswered call
+2. **Retry rescue (pre-dispatch).** Local gets TWO attempts first: an
+   attempt killed mid-prefill leaves its progress in Ollama's slot cache,
+   so the client's silent retry resumes the prefix and a
+   cold-but-under-ceiling context completes locally. After
+   `ROUTER_RETRY_RESCUE_AFTER` (default 2) consecutive unanswered
+   dispatches, the next one is rescued to Claude. Original rationale: Cline aborts an unanswered call
    client-side at ~300s and silently retries the identical payload.
    LiteLLM cannot cancel an upstream call that is still prefilling (no
    chunks flow, so the disconnect is only observed at first write), so
@@ -162,7 +167,16 @@ finish inside any sane timeout. Four layers prevent that:
    `claude-code` is tool-native and 200K-window, so the request survives
    the hop. Mirrored for the `gpt-` aliases.
 
-4. **`num_retries: 0` + `request_timeout: 330` (GPU protection).**
+4. **Big-context escalations use the API-key tier.** The subscription
+   throttles input-tokens-per-minute, so a ~100K+ saturation/rescue
+   prompt loops on 429s inside claude-proxy until the client aborts.
+   When claude-proxy reports an API key (`/health`), escalations tagged
+   saturation/retry-rescue with an estimate ≥
+   `ROUTER_BIG_ESCALATION_TOKENS` (60K) upgrade `claude-code` →
+   `ROUTER_BIG_ESCALATION_MODEL` (claude-sonnet-5). Janitor calls and
+   small escalations stay on the free subscription tier.
+
+5. **`num_retries: 0` + `request_timeout: 330` (GPU protection).**
    Fallbacks replace retries: retrying a timed-out local call just
    burned the timeout twice before the client saw anything. And because
    Cline hangs up at ~300s, any request still open past ~310s is serving

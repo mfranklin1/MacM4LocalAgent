@@ -8,6 +8,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **Big-context escalations upgrade to the API-key tier** — the Claude
+  subscription throttles input-tokens-per-minute, so a ~100K+ prompt
+  (saturation escalation or retry-rescue of a full-window turn) never got
+  through: claude-proxy looped on 429s until the client aborted with
+  "Model returned empty response" (observed 2026-07-02). When claude-proxy
+  reports an API key, escalations tagged saturation/retry-rescue with an
+  estimate ≥ `ROUTER_BIG_ESCALATION_TOKENS` (60K) upgrade to
+  `ROUTER_BIG_ESCALATION_MODEL` (claude-sonnet-5). Small claude-code turns
+  (janitor, complexity escalations) stay on the free subscription tier.
+- **Local gets two attempts before retry-rescue** — an attempt killed
+  mid-prefill leaves its progress in Ollama's slot cache, so the client's
+  retry resumes the prefix and a cold-but-under-ceiling context (est ~83K)
+  completes locally instead of being rescued to Claude on the first
+  timeout. Rescue now fires after `ROUTER_RETRY_RESCUE_AFTER` (default 2)
+  consecutive unanswered dispatches.
 - **Every ledger row now carries a route_reason** — direct model calls
   (context janitor, IDE side-features, scripts) previously landed with an
   empty reason, making recurring mystery traffic unattributable (observed

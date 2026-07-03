@@ -186,6 +186,17 @@ CLAUDE_PROXY_PORT = int(
 _apikey_health_cache: dict[str, Any] = {"available": False, "expires_at": 0.0}
 _APIKEY_HEALTH_TTL = 30.0
 
+# Big-context escalations (saturation / retry-rescue at ~full local window)
+# exceed the subscription tier's input-tokens-per-minute budget; when an API
+# key is available they upgrade to this model instead of claude-code.
+_BIG_ESCALATION_MODEL = (
+    os.environ.get("ROUTER_BIG_ESCALATION_MODEL", "claude-sonnet-5").strip()
+    or "claude-sonnet-5"
+)
+_BIG_ESCALATION_TOKENS = int(
+    os.environ.get("ROUTER_BIG_ESCALATION_TOKENS", "60000")
+)
+
 
 def _attribute_request(data: dict[str, Any]) -> None:
     """Guarantee every request carries a route_reason.
@@ -687,47 +698,61 @@ def _note_real_usage(task_id: str | None, prompt_tokens: int) -> None:
 # fallback never fires for these because the client is gone before the
 # proxy times out.
 #
-# Rescue rule: a Cline dispatch whose task has a PRIOR dispatch that never
-# completed (within the window) is a retry of a hung attempt -- route it to
-# claude-code instead of re-entering the same wall. Local gets one full
-# attempt per turn; the retry gets a fast Claude answer while the zombie's
-# prefill warms the cache for future local turns. Dispatches are noted in
+# Rescue rule: a Cline dispatch whose task has ROUTER_RETRY_RESCUE_AFTER
+# (default 2) consecutive unanswered dispatches inside the window is stuck
+# -- route it to claude instead of re-entering the same wall. Local gets
+# TWO attempts before the rescue: a first attempt that dies to the client
+# timeout mid-prefill leaves its progress in Ollama's slot cache, so the
+# second attempt resumes the prefix and usually completes -- a cold ~85K
+# prefill needs more than one 300s client window but is NOT beyond the
+# local model (observed 2026-07-02: est-83K turn rescued to Claude when a
+# second local attempt would have finished). Dispatches are noted in
 # decide_tier_cline, completions in _record (same fingerprint keyspace as
 # the real-usage map). Disable with ROUTER_RETRY_RESCUE=0.
-_TASK_LAST_DISPATCH: dict[str, tuple[float, bool]] = {}  # fp -> (ts, completed)
+_TASK_LAST_DISPATCH: dict[str, tuple[float, bool, int]] = {}  # fp -> (ts, completed, unanswered)
 _TASK_DISPATCH_LOCK = threading.Lock()
 _RETRY_RESCUE_WINDOW_SECONDS = 15 * 60
+_RETRY_RESCUE_AFTER = max(1, int(os.environ.get("ROUTER_RETRY_RESCUE_AFTER", "2")))
 
 
 def _note_dispatch(task_id: str | None) -> None:
-    """Record that a routing decision was just made for this task."""
+    """Record that a routing decision was just made for this task,
+    incrementing the consecutive-unanswered counter (reset on
+    completion)."""
     if not task_id:
         return
     now = time.time()
     with _TASK_DISPATCH_LOCK:
         expired = [
             k
-            for k, (ts, _) in _TASK_LAST_DISPATCH.items()
+            for k, (ts, _, _) in _TASK_LAST_DISPATCH.items()
             if now - ts > _RETRY_RESCUE_WINDOW_SECONDS
         ]
         for k in expired:
             _TASK_LAST_DISPATCH.pop(k, None)
-        _TASK_LAST_DISPATCH[task_id] = (now, False)
+        prev = _TASK_LAST_DISPATCH.get(task_id)
+        unanswered = 1 if prev is None or prev[1] else prev[2] + 1
+        _TASK_LAST_DISPATCH[task_id] = (now, False, unanswered)
 
 
 def _note_completion(task_id: str | None) -> None:
-    """Mark the task's most recent dispatch as answered."""
+    """Mark the task's most recent dispatch as answered and reset the
+    consecutive-unanswered counter."""
     if not task_id:
         return
     with _TASK_DISPATCH_LOCK:
         entry = _TASK_LAST_DISPATCH.get(task_id)
         if entry is not None:
-            _TASK_LAST_DISPATCH[task_id] = (entry[0], True)
+            _TASK_LAST_DISPATCH[task_id] = (entry[0], True, 0)
 
 
 def _should_retry_rescue(task_id: str | None) -> bool:
-    """True when this dispatch follows an unanswered dispatch of the same
-    task inside the rescue window -- i.e. the client gave up and retried."""
+    """True when this dispatch follows _RETRY_RESCUE_AFTER consecutive
+    unanswered dispatches of the same task inside the rescue window --
+    i.e. the client gave up and retried, twice. Local deliberately gets
+    a second attempt first: an attempt killed mid-prefill leaves its
+    progress in Ollama's slot cache, so the retry resumes the prefix and
+    a cold-but-under-ceiling context completes locally."""
     if not task_id or not _control_flag("ROUTER_RETRY_RESCUE", "1"):
         return False
     now = time.time()
@@ -735,8 +760,12 @@ def _should_retry_rescue(task_id: str | None) -> bool:
         entry = _TASK_LAST_DISPATCH.get(task_id)
         if entry is None:
             return False
-        ts, completed = entry
-        return not completed and now - ts <= _RETRY_RESCUE_WINDOW_SECONDS
+        ts, completed, unanswered = entry
+        return (
+            not completed
+            and unanswered >= _RETRY_RESCUE_AFTER
+            and now - ts <= _RETRY_RESCUE_WINDOW_SECONDS
+        )
 
 
 def _last_real_usage(task_id: str | None) -> int:
@@ -1703,6 +1732,34 @@ class SizeBasedRouter(_LiteLLMCustomLogger):
                             f"{base_reason} | escalation[{choice}] "
                             "no-apikey-downgrade->haiku"
                         )
+
+            # ---- Big-context escalation: subscription can't serve it ----
+            # The subscription tier throttles input-tokens-per-minute, so a
+            # ~100K+ prompt (saturation escalation or retry-rescue of a
+            # full-window turn) never gets through: claude-proxy loops on
+            # 429s until the client aborts (observed 2026-07-02 -- rescue
+            # answered nobody, then the client retried into the same wall).
+            # When an API key is available, upgrade these to the API-key
+            # tier, which has the rate budget for full-window requests.
+            # Runs AFTER the user's escalation choice (an already-upgraded
+            # model skips this: model != claude-code) and BEFORE the
+            # offline chokepoint (offline downgrade still wins). Small
+            # claude-code turns (complexity/tool-failure escalations, the
+            # janitor) stay on the subscription tier.
+            if data.get("model") == "claude-code":
+                meta = data.setdefault("metadata", {})
+                base_reason = meta.get("route_reason") or ""
+                est = int(meta.get("route_tokens_estimated", 0) or 0)
+                is_big_escalation = est >= _BIG_ESCALATION_TOKENS and (
+                    "saturation" in base_reason or "retry-rescue" in base_reason
+                )
+                if is_big_escalation and await _api_key_available():
+                    data["model"] = _BIG_ESCALATION_MODEL
+                    meta["route_decision"] = _BIG_ESCALATION_MODEL
+                    meta["route_reason"] = (
+                        f"{base_reason} | big-context->"
+                        f"{_BIG_ESCALATION_MODEL}(apikey)"
+                    )
 
             # Offline-mode chokepoint. Runs AFTER routing so it catches
             # both `hybrid-auto`-driven Claude decisions AND direct
