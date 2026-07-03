@@ -525,7 +525,14 @@ def _near_tier_boundary(heuristic_tokens: int) -> bool:
 def _collect_text(messages: Iterable[dict[str, Any]] | None) -> tuple[int, str]:
     """Walk message contents once, returning (total_chars, flat_text).
     Used by both the heuristic and the accurate path so we don't iterate
-    the messages list twice."""
+    the messages list twice.
+
+    Assistant `tool_calls` arguments count toward the total: they are part
+    of the upstream prompt on every subsequent turn, and for an agent
+    harness (Cline) they carry whole file bodies. Skipping them was one of
+    the two big holes that let the saturation guard under-count a 105K-token
+    request as 21K (2026-07-02); the other is the `tools` definition array,
+    which lives outside `messages` -- see _estimate_request_tokens."""
     total_chars = 0
     parts: list[str] = []
     if not messages:
@@ -540,6 +547,13 @@ def _collect_text(messages: Iterable[dict[str, Any]] | None) -> tuple[int, str]:
                 if isinstance(part, dict) and isinstance(part.get("text"), str):
                     total_chars += len(part["text"])
                     parts.append(part["text"])
+        tool_calls = m.get("tool_calls")
+        if isinstance(tool_calls, list):
+            for tc in tool_calls:
+                fn = tc.get("function") if isinstance(tc, dict) else None
+                if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                    total_chars += len(fn["arguments"])
+                    parts.append(fn["arguments"])
     return total_chars, "\n".join(parts)
 
 
@@ -568,6 +582,74 @@ def _estimate_tokens(messages: Iterable[dict[str, Any]] | None) -> int:
         return max(1, len(enc.encode(flat, disallowed_special=())))
     except Exception:
         return heuristic
+
+
+def _estimate_request_tokens(data: dict[str, Any] | None) -> int:
+    """Token estimate for the FULL wire request: message text, tool-call
+    arguments (via _collect_text), and the `tools` definition array.
+
+    Cline resends its complete tool schema on every call -- ~290K chars
+    (~75K tokens) before the conversation even starts -- and `tools` lives
+    at the top level of the request, invisible to any messages-only
+    estimator. Observed 2026-07-02: messages-only estimate 21K vs 105K
+    real prompt_tokens, so the 85%-of-ceiling saturation guard never
+    fired and local-long timed out at the 131K num_ctx wall."""
+    if not isinstance(data, dict):
+        return 0
+    tokens = _estimate_tokens(data.get("messages"))
+    tools = data.get("tools")
+    if isinstance(tools, list) and tools:
+        try:
+            tokens += _heuristic_tokens_from_chars(len(json.dumps(tools)))
+        except (TypeError, ValueError):
+            pass
+    return tokens
+
+
+# ----- Real-usage feedback ---------------------------------------------------
+#
+# Upstream responses report the true prompt size (usage.prompt_tokens);
+# _record() already persists it to cost.db. We additionally keep the latest
+# value per task fingerprint in memory so the saturation guard can use
+# `max(estimate, last_real)` -- the estimator can only drift low (unseen
+# modalities, provider-side templating overhead), and within a task the
+# context is monotonic between condensations, so the last real size is a
+# reliable floor for the next turn. Entries use the latest (not max) value
+# so a Cline context-condense drops the floor and routing returns to the
+# local tier.
+_TASK_REAL_USAGE: dict[str, tuple[float, int]] = {}
+_TASK_REAL_USAGE_LOCK = threading.Lock()
+_TASK_REAL_USAGE_TTL_SECONDS = 30 * 60  # matches _STICKY_TTL_SECONDS
+
+
+def _note_real_usage(task_id: str | None, prompt_tokens: int) -> None:
+    """Record the latest upstream-reported prompt size for a task."""
+    if not task_id or prompt_tokens <= 0:
+        return
+    now = time.time()
+    with _TASK_REAL_USAGE_LOCK:
+        expired = [
+            k
+            for k, (ts, _) in _TASK_REAL_USAGE.items()
+            if now - ts > _TASK_REAL_USAGE_TTL_SECONDS
+        ]
+        for k in expired:
+            _TASK_REAL_USAGE.pop(k, None)
+        _TASK_REAL_USAGE[task_id] = (now, prompt_tokens)
+
+
+def _last_real_usage(task_id: str | None) -> int:
+    """Latest upstream-reported prompt size for a task, or 0 if unknown
+    or expired."""
+    if not task_id:
+        return 0
+    now = time.time()
+    with _TASK_REAL_USAGE_LOCK:
+        ts, tokens = _TASK_REAL_USAGE.get(task_id, (0.0, 0))
+        if tokens and now - ts > _TASK_REAL_USAGE_TTL_SECONDS:
+            _TASK_REAL_USAGE.pop(task_id, None)
+            return 0
+        return tokens
 
 
 def _flat_prompt(messages: Iterable[dict[str, Any]] | None) -> str:
@@ -1014,6 +1096,7 @@ def _try_turbo_escalation(
 
 def decide_tier_cline(
     messages: Iterable[dict[str, Any]] | None,
+    request_data: dict[str, Any] | None = None,
 ) -> tuple[str, str, int]:
     """Cline-aware tier decision. Returns (model, reason, task_tokens).
 
@@ -1021,6 +1104,10 @@ def decide_tier_cline(
     extracted task -- NOT the full request -- because routing is by
     task complexity, not harness size. Useful for cost-attribution
     in the request log: "this turn billed against a 12-token task".
+
+    `request_data` is the full request dict when available (the pre-call
+    hook passes it); the saturation guard uses it to count the `tools`
+    definition array, which lives outside `messages`.
     """
     task = _extract_user_task(messages)
     if task is None:
@@ -1120,14 +1207,33 @@ def decide_tier_cline(
     #     visibly past ~70% (the ContextManager truncation threshold
     #     on the Cline side, separately).
     #   - Override with ROUTER_SATURATION_FRACTION env var.
-    full_request_tokens = _estimate_tokens(messages)
+    #
+    # Two sizing sources, take the max:
+    #   - The full-request estimate (messages + tool_calls args + `tools`
+    #     schema array when request_data is available).
+    #   - The latest upstream-reported prompt_tokens for this task. The
+    #     estimator can only drift LOW, so real usage is a floor; it also
+    #     decays naturally -- a Cline condense shrinks the next reported
+    #     value and routing returns to local.
+    #
+    # No sticky marking here (unlike the complexity/failure escalations):
+    # saturation is re-derived per turn from current size, so pinning it
+    # for 30 minutes would keep a task on Claude even after a condense
+    # brought it back under the local ceiling.
+    if request_data is not None:
+        full_request_tokens = _estimate_request_tokens(request_data)
+    else:
+        full_request_tokens = _estimate_tokens(messages)
+    last_real = _last_real_usage(fingerprint)
+    effective_tokens = max(full_request_tokens, last_real)
     saturation_fraction = float(
         os.environ.get("ROUTER_SATURATION_FRACTION", "0.85")
     )
     saturation_limit = int(ROUTE_LONG_MAX * saturation_fraction)
-    if full_request_tokens > saturation_limit:
+    if effective_tokens > saturation_limit:
         sat_reason = (
-            f"saturation: {full_request_tokens} > {saturation_limit} "
+            f"saturation: est={full_request_tokens} real_last={last_real} "
+            f"-> {effective_tokens} > {saturation_limit} "
             f"({int(saturation_fraction * 100)}% of {ROUTE_LONG_MAX})"
         )
         # Lifecycle-aware escalation: when TURBO_ENABLED=1, attempt context
@@ -1146,7 +1252,6 @@ def decide_tier_cline(
                     f"cline+saturation({fingerprint}): {turbo_reason}",
                     task_tokens,
                 )
-        _mark_sticky(fingerprint, sat_reason)
         return (
             "claude-code",
             f"cline+saturation({fingerprint}): {sat_reason}",
@@ -1390,7 +1495,7 @@ class SizeBasedRouter(_LiteLLMCustomLogger):
                 # over-generation control, so the two stay aligned.
                 cline_mode = _looks_like_cline(msgs)
                 if cline_mode:
-                    model, reason, tokens = decide_tier_cline(msgs)
+                    model, reason, tokens = decide_tier_cline(msgs, data)
                     reason = f"cline-mode: {reason}"
                     # decide_tier_cline's token count is just the
                     # <task>-envelope estimate (surfaced in the reason as
@@ -1402,7 +1507,7 @@ class SizeBasedRouter(_LiteLLMCustomLogger):
                     # number only when the turn completes. Recompute the full
                     # request estimate for display/cost; the routing decision
                     # itself already used the task estimate above.
-                    tokens = _estimate_tokens(msgs)
+                    tokens = _estimate_request_tokens(data)
                 else:
                     model, reason, tokens = decide_tier(msgs)
                 data["model"] = model
@@ -1782,6 +1887,10 @@ class SizeBasedRouter(_LiteLLMCustomLogger):
         task_id = nested_meta.get("task_id") or top_meta.get("task_id")
         task_text = nested_meta.get("task_text") or top_meta.get("task_text")
 
+        # Feed the real prompt size back to the saturation guard so the
+        # next turn of this task routes on ground truth, not the estimate.
+        _note_real_usage(task_id, in_tok)
+
         self._conn.execute(
             """
             INSERT INTO requests
@@ -1921,10 +2030,24 @@ class SizeBasedRouter(_LiteLLMCustomLogger):
         """Mirror the in-memory dict to ACTIVE_PATH so the dashboard
         process (separate launchd plist) can read it. Atomic via
         write-rename so a concurrent reader never sees a half-written
-        file. Never raises."""
+        file. Never raises.
+
+        Sweeps TTL-expired entries first: the dashboard reads ACTIVE_PATH
+        directly (it never calls snapshot_active), so without a sweep here
+        a call whose failure path skipped both hooks -- observed with
+        timeout-then-exhausted-fallback errors, 2026-07-02 -- sits in the
+        file as a ghost "active" row until the next proxy restart."""
         try:
             ACTIVE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            now = time.time()
             with self._active_lock:
+                expired = [
+                    cid
+                    for cid, v in self._active.items()
+                    if now - v.get("started", now) > ACTIVE_TTL_SEC
+                ]
+                for cid in expired:
+                    self._active.pop(cid, None)
                 payload = [
                     {**v, "call_id": cid}
                     for cid, v in self._active.items()

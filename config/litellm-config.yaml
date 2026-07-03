@@ -249,16 +249,27 @@ litellm_settings:
   database_url: "sqlite:///./cost/cost.db"
   set_verbose: false
   # Auto-cancel requests whose upstream connection is still open after
-  # 360 s. Protects against orphaned Ollama generations when Cline drops
+  # 480 s. Protects against orphaned Ollama generations when Cline drops
   # its network connection mid-stream (e.g. Cursor crash, laptop sleep).
-  # The MacM4Handler client-side abort fires at 300 s; this proxy-side
-  # timeout gives a 60 s grace window before LiteLLM closes the Ollama
-  # socket itself.
-  request_timeout: 360
+  #
+  # 480 (was 360): a cold-cache prefill on local-long -- Ollama restart or
+  # prefix-cache eviction mid-task -- legitimately needs 5-7 min at ~100K
+  # context before the first streamed byte. The saturation guard escalates
+  # over-ceiling requests to Claude BEFORE dispatch, so anything still
+  # hitting this timeout is a viable-but-slow local call; give it headroom,
+  # then let the local-long -> claude-code fallback (router_settings below)
+  # answer it rather than 500ing the client.
+  request_timeout: 480
 
 router_settings:
-  # Retry once before falling back, with a short pause to respect rate limits.
-  num_retries: 1
+  # No retries -- fall back immediately. Retrying was designed for
+  # transient Claude 429s, but it also re-ran local-long timeouts: a
+  # request that just burned the full request_timeout on a too-slow
+  # prefill would burn it AGAIN on the retry (2x 6 min observed
+  # 2026-07-02) before the client saw an error. The fallback chain is
+  # the recovery path: a rate-limited Claude turn gets a local answer
+  # and a timed-out local turn gets a Claude answer, both immediately.
+  num_retries: 0
   retry_after: 5
   # When a Claude group is rate-limited, fall back to local-long (Ollama).
   # Using a local model avoids Anthropic-specific param bleed-through that
@@ -280,6 +291,16 @@ router_settings:
     - gpt-claude-code: ["gpt-local-long"]
     - gpt-claude-sonnet-5: ["gpt-local-long"]
     - gpt-claude-opus-4-8: ["gpt-local-long"]
+    # Reverse direction: a local-long turn that still fails after the
+    # saturation guard (cold-cache prefill slower than request_timeout,
+    # Ollama crash/restart mid-task) fails over to Claude instead of
+    # returning a 500 the harness can only retry into the same wall.
+    # claude-code is tool-native and 200K-window, so an over-ceiling
+    # request survives the hop. Before 2026-07-02 there was NO fallback
+    # for local-long ("No fallback model group found") and a saturated
+    # Cline task died in a 6-minute-per-attempt timeout loop.
+    - local-long: ["claude-code"]
+    - gpt-local-long: ["gpt-claude-code"]
 
 # No general_settings.master_key by design.
 #
