@@ -249,22 +249,22 @@ litellm_settings:
   database_url: "sqlite:///./cost/cost.db"
   set_verbose: false
   # Auto-cancel requests whose upstream connection is still open after
-  # 330 s. This is the GPU-protection backstop: LiteLLM cannot cancel an
-  # upstream call that is still PREFILLING when its client disconnects
-  # (no chunks flow, so the disconnect is only observed at first write),
-  # and Ollama's Parallel:1 means one zombie blocks every queued call.
+  # 750 s -- sized from MEASUREMENT, not guesswork (2026-07-02 benchmark):
+  # a cold prefill of the full 131,072-token window on qwen3-coder-next
+  # takes 786 s (167 tok/s at full depth); the saturation guard caps
+  # locally-routed requests at ~111K, whose cold prefill is ~670 s. 750
+  # covers worst-case legit local work (cold start after an Ollama
+  # restart) plus generation margin.
   #
-  # 330 (was 480, was 360): Cline aborts an unanswered call client-side
-  # at ~300 s and silently retries, so any request still open past ~310 s
-  # is serving a client that already hung up -- keeping it alive only
-  # grinds the GPU (observed 2026-07-02: repeated 8-minute zombies, each
-  # head-of-line-blocking the retry queued behind it). 330 gives real
-  # turns the full client window plus margin, then kills the zombie
-  # ~30 s after the abort. The retry that follows is routed to
-  # claude-code by the router's retry-rescue rule (never re-queued
-  # locally), and over-ceiling requests never reach this point (the
-  # saturation guard escalates pre-dispatch).
-  request_timeout: 330
+  # ORDERING CONTRACT: this MUST be shorter than the client's first-byte
+  # timeout (Cline's LLM fetch uses headersTimeout=900_000 as of the
+  # fix/llm-fetch-headers-timeout PR; undici's 300_000 default was the
+  # source of the silent ~300 s client aborts). Proxy times out FIRST,
+  # while the client is still connected, so the local-long -> claude-code
+  # fallback serves the answer in-band instead of answering a client
+  # that already hung up. If the client timeout is ever lowered below
+  # this value, zombies and silent aborts return.
+  request_timeout: 750
 
 router_settings:
   # No retries -- fall back immediately. Retrying was designed for
