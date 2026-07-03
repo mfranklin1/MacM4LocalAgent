@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **Retry rescue: a timed-out local turn is answered by Claude, never
+  retried locally** — Cline aborts an unanswered call at ~300s and
+  silently retries the identical payload; the abandoned attempt kept
+  grinding Ollama's single cache slot (LiteLLM can't cancel a request
+  that is still prefilling) while the retry queued behind it, looping
+  5-8 GPU-minutes per turn. The router now ledgers every local Cline
+  dispatch, marks it answered on success, and routes a dispatch whose
+  predecessor went unanswered (15-min window) to `claude-code`
+  (`cline+retry-rescue` reason, kill switch `ROUTER_RETRY_RESCUE=0`,
+  not sticky, `[local]` tag still wins).
+- **GPU protection: `request_timeout` 480 → 330** — Cline hangs up at
+  ~300s, so any request still open past ~310s is serving a disconnected
+  client; 330 kills the zombie ~30s after the abort instead of letting
+  it block the queue for 8 minutes.
 - **Context-saturation guard actually fires now** — request sizing counts
   assistant `tool_calls` arguments (`_collect_text`) and the top-level
   `tools` definition array (`_estimate_request_tokens`). Cline resends its

@@ -249,17 +249,22 @@ litellm_settings:
   database_url: "sqlite:///./cost/cost.db"
   set_verbose: false
   # Auto-cancel requests whose upstream connection is still open after
-  # 480 s. Protects against orphaned Ollama generations when Cline drops
-  # its network connection mid-stream (e.g. Cursor crash, laptop sleep).
+  # 330 s. This is the GPU-protection backstop: LiteLLM cannot cancel an
+  # upstream call that is still PREFILLING when its client disconnects
+  # (no chunks flow, so the disconnect is only observed at first write),
+  # and Ollama's Parallel:1 means one zombie blocks every queued call.
   #
-  # 480 (was 360): a cold-cache prefill on local-long -- Ollama restart or
-  # prefix-cache eviction mid-task -- legitimately needs 5-7 min at ~100K
-  # context before the first streamed byte. The saturation guard escalates
-  # over-ceiling requests to Claude BEFORE dispatch, so anything still
-  # hitting this timeout is a viable-but-slow local call; give it headroom,
-  # then let the local-long -> claude-code fallback (router_settings below)
-  # answer it rather than 500ing the client.
-  request_timeout: 480
+  # 330 (was 480, was 360): Cline aborts an unanswered call client-side
+  # at ~300 s and silently retries, so any request still open past ~310 s
+  # is serving a client that already hung up -- keeping it alive only
+  # grinds the GPU (observed 2026-07-02: repeated 8-minute zombies, each
+  # head-of-line-blocking the retry queued behind it). 330 gives real
+  # turns the full client window plus margin, then kills the zombie
+  # ~30 s after the abort. The retry that follows is routed to
+  # claude-code by the router's retry-rescue rule (never re-queued
+  # locally), and over-ceiling requests never reach this point (the
+  # saturation guard escalates pre-dispatch).
+  request_timeout: 330
 
 router_settings:
   # No retries -- fall back immediately. Retrying was designed for

@@ -68,9 +68,11 @@ def _clean_module_state(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(rrs, "_TIKTOKEN_DISABLED", True)
     rrs._sticky_escalations.clear()
     rrs._TASK_REAL_USAGE.clear()
+    rrs._TASK_LAST_DISPATCH.clear()
     yield
     rrs._sticky_escalations.clear()
     rrs._TASK_REAL_USAGE.clear()
+    rrs._TASK_LAST_DISPATCH.clear()
 
 
 # ---- _collect_text: tool_calls arguments -----------------------------------
