@@ -307,16 +307,34 @@ class TestRetryDelay(unittest.TestCase):
 
 
 class _FakeResp:
+    """Faithful to the lifetime semantics that caused the 2026-07-06
+    empty-stream bug: once closed, the body can no longer be streamed.
+    A handler that closes the transport before Starlette consumes the
+    StreamingResponse generator now yields an empty body in tests too."""
+
     def __init__(self, status_code: int, content: bytes = b"{}", headers: dict | None = None):
         self.status_code = status_code
         self.content = content
         self.headers = headers or {}
+        self.closed = False
 
     async def aread(self) -> bytes:
         return self.content
 
+    async def aclose(self) -> None:
+        self.closed = True
+
     async def aiter_bytes(self):
+        if self.closed:
+            return
         yield self.content
+
+    async def __aexit__(self, *exc) -> bool:
+        await self.aclose()
+        return False
+
+    async def __aenter__(self) -> _FakeResp:
+        return self
 
 
 class _FakeStreamCtx:
@@ -327,35 +345,52 @@ class _FakeStreamCtx:
         return self._resp
 
     async def __aexit__(self, *exc) -> bool:
+        await self._resp.aclose()
         return False
 
 
 class _FakeClient:
-    """Stands in for httpx.AsyncClient; serves canned responses in order."""
+    """Stands in for httpx.AsyncClient; serves canned responses in order.
+    Mirrors the real interface used by the server: post(), stream(),
+    build_request()/send(stream=True), aclose(). Closing the client
+    closes every response it produced (as httpx does), so lifetime bugs
+    surface as empty streamed bodies."""
 
     responses: list[_FakeResp] = []
     calls: int = 0
 
     def __init__(self, *a, **kw) -> None:
-        pass
+        self._produced: list[_FakeResp] = []
 
     async def __aenter__(self) -> _FakeClient:
         return self
 
     async def __aexit__(self, *exc) -> bool:
+        await self.aclose()
         return False
 
-    async def post(self, *a, **kw) -> _FakeResp:
+    async def aclose(self) -> None:
+        for r in self._produced:
+            await r.aclose()
+
+    def _next(self) -> _FakeResp:
         cls = type(self)
         resp = cls.responses[cls.calls]
         cls.calls += 1
+        self._produced.append(resp)
         return resp
 
+    async def post(self, *a, **kw) -> _FakeResp:
+        return self._next()
+
     def stream(self, *a, **kw) -> _FakeStreamCtx:
-        cls = type(self)
-        resp = cls.responses[cls.calls]
-        cls.calls += 1
-        return _FakeStreamCtx(resp)
+        return _FakeStreamCtx(self._next())
+
+    def build_request(self, *a, **kw):
+        return object()
+
+    async def send(self, request, stream: bool = False) -> _FakeResp:
+        return self._next()
 
 
 class TestSubscription429Retry(unittest.IsolatedAsyncioTestCase):

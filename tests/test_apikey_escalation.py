@@ -277,6 +277,9 @@ class _FakeClient:
     async def __aexit__(self, *exc) -> bool:
         return False
 
+    async def aclose(self) -> None:
+        return None
+
     async def post(self, *a, **kw) -> _FakeResp:
         cls = type(self)
         cls.seen_headers.append(dict(kw.get("headers") or {}))

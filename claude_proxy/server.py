@@ -424,25 +424,41 @@ async def _route_local(request: Request, body: dict[str, Any]) -> Response:
         is_stream,
     )
 
+    # Same lifetime rule as _forward_messages: no `async with` ownership of
+    # the client/response in the streaming branch -- Starlette pulls the
+    # generator after this function returns, and a context-managed
+    # transport is already closed by then (empty streamed bodies).
     timeout = httpx.Timeout(360.0, connect=10.0)
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    client = httpx.AsyncClient(timeout=timeout)
+    try:
         if is_stream:
-            async with client.stream(
+            req = client.build_request(
                 "POST",
                 f"{LITELLM_BASE}/v1/chat/completions",
                 json=oai_body,
                 headers={"Content-Type": "application/json"},
-            ) as resp:
-                if resp.status_code != 200:
-                    body_bytes = await resp.aread()
-                    return Response(content=body_bytes, status_code=resp.status_code,
-                                    media_type="application/json")
+            )
+            resp = await client.send(req, stream=True)
+            if resp.status_code != 200:
+                body_bytes = await resp.aread()
+                await resp.aclose()
+                return Response(content=body_bytes, status_code=resp.status_code,
+                                media_type="application/json")
 
-                async def _gen() -> AsyncIterator[bytes]:
+            async def _gen(
+                resp: httpx.Response = resp,
+                owned_client: httpx.AsyncClient = client,
+            ) -> AsyncIterator[bytes]:
+                try:
                     async for chunk in _stream_openai_to_anthropic(resp.aiter_lines(), original_model):
                         yield chunk
+                finally:
+                    await resp.aclose()
+                    await owned_client.aclose()
 
-                return StreamingResponse(_gen(), media_type="text/event-stream")
+            streaming = StreamingResponse(_gen(), media_type="text/event-stream")
+            client = None
+            return streaming
         else:
             resp = await client.post(
                 f"{LITELLM_BASE}/v1/chat/completions",
@@ -454,6 +470,9 @@ async def _route_local(request: Request, body: dict[str, Any]) -> Response:
                                 media_type="application/json")
             oai_json = resp.json()
             return JSONResponse(_openai_to_anthropic(oai_json, original_model))
+    finally:
+        if client is not None:
+            await client.aclose()
 
 
 # ── upstream (passthrough / apikey) routing path ─────────────────────────────
@@ -516,26 +535,41 @@ async def _route_upstream(request: Request, body: dict[str, Any], mode: str) -> 
     raw_body = json.dumps(body).encode()
     timeout = httpx.Timeout(360.0, connect=10.0)
 
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    # Same lifetime rule as _forward_messages: the streaming branch must
+    # not context-manage the client/response (Starlette consumes the
+    # generator after return; a closed transport yields an empty body).
+    client = httpx.AsyncClient(timeout=timeout)
+    try:
         if is_stream:
-            async with client.stream(
+            req = client.build_request(
                 "POST",
                 f"{ANTHROPIC_BASE}/v1/messages",
                 content=raw_body,
                 headers=upstream_headers,
-            ) as resp:
-                upstream_status = resp.status_code
-                if upstream_status != 200:
-                    body_bytes = await resp.aread()
-                    return Response(content=body_bytes, status_code=upstream_status,
-                                    media_type="application/json")
+            )
+            resp = await client.send(req, stream=True)
+            upstream_status = resp.status_code
+            if upstream_status != 200:
+                body_bytes = await resp.aread()
+                await resp.aclose()
+                return Response(content=body_bytes, status_code=upstream_status,
+                                media_type="application/json")
 
-                async def _gen() -> AsyncIterator[bytes]:
+            async def _gen(
+                resp: httpx.Response = resp,
+                owned_client: httpx.AsyncClient = client,
+            ) -> AsyncIterator[bytes]:
+                try:
                     async for chunk in _passthrough_stream(resp):
                         yield chunk
+                finally:
+                    await resp.aclose()
+                    await owned_client.aclose()
 
-                return StreamingResponse(_gen(), media_type="text/event-stream",
-                                         status_code=upstream_status)
+            streaming = StreamingResponse(_gen(), media_type="text/event-stream",
+                                          status_code=upstream_status)
+            client = None
+            return streaming
         else:
             resp = await client.post(
                 f"{ANTHROPIC_BASE}/v1/messages",
@@ -544,6 +578,9 @@ async def _route_upstream(request: Request, body: dict[str, Any], mode: str) -> 
             )
             return Response(content=resp.content, status_code=resp.status_code,
                             media_type="application/json")
+    finally:
+        if client is not None:
+            await client.aclose()
 
 
 # ── routes ───────────────────────────────────────────────────────────────────
@@ -654,38 +691,67 @@ async def _forward_messages(
     first pass. The final attempt returns the 429 to LiteLLM so its
     fallback chain still engages once the backoff budget is exhausted.
     """
+    # LIFETIME RULE for the streaming branch: the httpx client and response
+    # MUST NOT be owned by `async with` blocks in this function. Starlette
+    # consumes the StreamingResponse generator AFTER this function returns,
+    # so context managers here have already closed the transport by the
+    # time the first chunk is pulled -- every streamed response arrives at
+    # the caller as an EMPTY body. That exact bug shipped through
+    # 2026-07-06: every streamed Claude-tier call via this proxy (janitor
+    # curations, saturation escalations) returned zero content ("Model
+    # returned empty response" in Cline) while buffered calls worked. The
+    # success path hands the OPEN client+response to the generator, which
+    # closes both in `finally`.
     timeout = httpx.Timeout(360.0, connect=10.0)
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    client = httpx.AsyncClient(timeout=timeout)
+    try:
         for attempt in range(RETRY_429_ATTEMPTS + 1):
             delay = 0.0
             if is_stream:
-                async with client.stream(
+                req = client.build_request(
                     "POST",
                     f"{ANTHROPIC_BASE}/v1/messages",
                     content=body,
                     headers=upstream_headers,
-                ) as resp:
-                    if resp.status_code == 429 and attempt < RETRY_429_ATTEMPTS:
-                        delay = _retry_delay(attempt, resp.headers.get("retry-after"))
-                        await resp.aread()  # drain before closing
-                        log.warning(
-                            "%s 429 (stream); retry %d/%d in %.1fs",
-                            log_tag, attempt + 1, RETRY_429_ATTEMPTS, delay,
-                        )
-                    elif resp.status_code != 200:
-                        body_bytes = await resp.aread()
-                        return Response(content=body_bytes, status_code=resp.status_code,
-                                        media_type="application/json")
-                    else:
-                        # Bind resp explicitly: _gen is defined inside the
-                        # retry loop, and a closure over the loop variable
-                        # would see whatever resp is when iterated (B023).
-                        async def _gen(resp: httpx.Response = resp) -> AsyncIterator[bytes]:
+                )
+                resp = await client.send(req, stream=True)
+                if resp.status_code == 429 and attempt < RETRY_429_ATTEMPTS:
+                    delay = _retry_delay(attempt, resp.headers.get("retry-after"))
+                    await resp.aread()  # drain before retrying
+                    await resp.aclose()
+                elif resp.status_code != 200:
+                    body_bytes = await resp.aread()
+                    await resp.aclose()
+                    return Response(content=body_bytes, status_code=resp.status_code,
+                                    media_type="application/json")
+                else:
+                    # Success: transfer ownership of the open client and
+                    # response to the generator. Bind both explicitly (a
+                    # closure over loop variables would see final values,
+                    # B023); null out `client` so the outer finally does
+                    # not close the transport under the live stream.
+                    async def _gen(
+                        resp: httpx.Response = resp,
+                        owned_client: httpx.AsyncClient = client,
+                    ) -> AsyncIterator[bytes]:
+                        try:
                             async for chunk in _passthrough_stream(resp):
                                 yield chunk
+                        finally:
+                            await resp.aclose()
+                            await owned_client.aclose()
 
-                        return StreamingResponse(_gen(), media_type="text/event-stream",
-                                                 status_code=resp.status_code)
+                    streaming = StreamingResponse(
+                        _gen(), media_type="text/event-stream",
+                        status_code=resp.status_code,
+                    )
+                    client = None
+                    return streaming
+                if delay:
+                    log.warning(
+                        "%s 429 (stream); retry %d/%d in %.1fs",
+                        log_tag, attempt + 1, RETRY_429_ATTEMPTS, delay,
+                    )
                 await asyncio.sleep(delay)
             else:
                 resp = await client.post(
@@ -706,6 +772,9 @@ async def _forward_messages(
         # Unreachable: the loop always returns on its final attempt
         # (attempt == RETRY_429_ATTEMPTS disables the retry branch).
         raise AssertionError("retry loop exited without returning")
+    finally:
+        if client is not None:
+            await client.aclose()
 
 
 @app.post("/subscription/v1/messages")
