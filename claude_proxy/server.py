@@ -96,6 +96,37 @@ CLAUDE_AUTH_MODE: str = os.environ.get("CLAUDE_AUTH_MODE", "subscription").lower
 LITELLM_BASE = f"http://127.0.0.1:{LITELLM_PORT}"
 ANTHROPIC_BASE = "https://api.anthropic.com"
 
+# ── upstream timeout (api.anthropic.com calls) ───────────────────────────────
+# TIMEOUT ORDERING CONTRACT (see config/litellm-config.yaml, litellm_settings):
+#   claude-proxy upstream 700s < LiteLLM request_timeout 750s < client
+#   (Cline llm-fetch headersTimeout) 900s.
+# Each hop must give up BEFORE the hop above it so failures surface in-band
+# to a still-connected caller instead of racing a client that already hung up.
+#
+# Why 700s and not the old 360s: Anthropic paces API-key requests once the
+# account's input-tokens-per-minute (ITPM) budget is exhausted. Back-to-back
+# ~140k-input sonnet escalations were observed (2026-07-06 incident) to hold
+# a request ~6 minutes before first byte and still succeed (cost.db row 5382:
+# 362s, 200 OK). At 360s the next two paced requests timed out HERE as 500s,
+# and LiteLLM's then-static claude-sonnet-5 -> local-long fallback dumped the
+# oversized prefill on the local GPU. 700s absorbs ITPM pacing with margin
+# while staying under LiteLLM's 750s. Connect stays short: pacing happens
+# after the connection is established, and a dead upstream should fail fast.
+DEFAULT_UPSTREAM_TIMEOUT: float = 700.0
+UPSTREAM_CONNECT_TIMEOUT: float = 10.0
+
+
+def _upstream_timeout() -> httpx.Timeout:
+    """Timeout for upstream api.anthropic.com calls (read/write/pool).
+
+    Env-overridable via CLAUDE_PROXY_UPSTREAM_TIMEOUT (seconds), read per
+    call so a live process honours an env change on the next request. Any
+    override must stay BELOW LiteLLM's request_timeout (750s) — see the
+    ordering contract above.
+    """
+    read = float(os.environ.get("CLAUDE_PROXY_UPSTREAM_TIMEOUT", str(DEFAULT_UPSTREAM_TIMEOUT)))
+    return httpx.Timeout(read, connect=UPSTREAM_CONNECT_TIMEOUT)
+
 # ── subscription token cache ─────────────────────────────────────────────────
 _token_cache: dict[str, Any] = {"token": None, "expires_at": 0.0}
 _TOKEN_TTL = 30.0  # seconds
@@ -533,7 +564,7 @@ async def _route_upstream(request: Request, body: dict[str, Any], mode: str) -> 
     upstream_headers.setdefault("anthropic-version", "2023-06-01")
 
     raw_body = json.dumps(body).encode()
-    timeout = httpx.Timeout(360.0, connect=10.0)
+    timeout = _upstream_timeout()
 
     # Same lifetime rule as _forward_messages: the streaming branch must
     # not context-manage the client/response (Starlette consumes the
@@ -702,7 +733,7 @@ async def _forward_messages(
     # returned empty response" in Cline) while buffered calls worked. The
     # success path hands the OPEN client+response to the generator, which
     # closes both in `finally`.
-    timeout = httpx.Timeout(360.0, connect=10.0)
+    timeout = _upstream_timeout()
     client = httpx.AsyncClient(timeout=timeout)
     try:
         for attempt in range(RETRY_429_ATTEMPTS + 1):

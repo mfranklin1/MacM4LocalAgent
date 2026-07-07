@@ -114,7 +114,8 @@ model_list:
 
   # Fable 5: thinking is always on and single requests on hard tasks can
   # run many minutes -- Cline streams by default and claude-proxy's
-  # upstream timeout is 360s, which covers it.
+  # upstream timeout is 700s (CLAUDE_PROXY_UPSTREAM_TIMEOUT, raised from
+  # 360s after the 2026-07-06 ITPM-pacing incident), which covers it.
   - model_name: claude-fable-5
     litellm_params:
       model: anthropic/claude-fable-5
@@ -264,6 +265,11 @@ litellm_settings:
   # fallback serves the answer in-band instead of answering a client
   # that already hung up. If the client timeout is ever lowered below
   # this value, zombies and silent aborts return.
+  #
+  # Full chain: claude-proxy upstream 700s (CLAUDE_PROXY_UPSTREAM_TIMEOUT,
+  # claude_proxy/server.py -- sized to absorb Anthropic ITPM pacing, which
+  # held a ~140k-input API-key request ~6 minutes before success on
+  # 2026-07-06) < LiteLLM request_timeout 750s < client 900s.
   request_timeout: 750
 
 router_settings:
@@ -276,26 +282,38 @@ router_settings:
   # and a timed-out local turn gets a Claude answer, both immediately.
   num_retries: 0
   retry_after: 5
-  # When a Claude group is rate-limited, fall back to local-long (Ollama).
-  # Using a local model avoids Anthropic-specific param bleed-through that
-  # occurs when falling back to another Anthropic model (e.g. thinking params
+  # claude-code (subscription tier) falls back to local-long (Ollama).
+  # Subscription-tier payloads are small enough for local: the size router
+  # only sends sub-escalation work to claude-code, so when the shared
+  # claude.ai quota 429s the local tier can absorb it. Using a local model
+  # also avoids Anthropic-specific param bleed-through that occurs when
+  # falling back to another Anthropic model (e.g. thinking params
   # auto-injected by LiteLLM for Sonnet/Opus but rejected by Haiku).
-  # Claude-tier fallbacks land on local-long: since the qwen3-coder-next
-  # import was recreated with the qwen3-coder RENDERER/PARSER (2026-07-02)
-  # and local-long moved to ollama_chat/, it's both the strongest local
-  # tier AND tool-native -- a rate-limited (429) claude-code turn carrying
-  # `tools` now degrades to structured tool_calls from the 80B model
-  # instead of stalling Cline with an unexecutable raw-JSON blob. (Router-
-  # level fallbacks bypass the pre-call hook's tool-native redirect, so
-  # the fallback target itself must be tool-native. qwen2.5-coder:32b was
+  # local-long is the right target: since the qwen3-coder-next import was
+  # recreated with the qwen3-coder RENDERER/PARSER (2026-07-02) and
+  # local-long moved to ollama_chat/, it's both the strongest local tier
+  # AND tool-native -- a rate-limited (429) claude-code turn carrying
+  # `tools` degrades to structured tool_calls from the 80B model instead
+  # of stalling Cline with an unexecutable raw-JSON blob. (Router-level
+  # fallbacks bypass the pre-call hook's tool-native redirect, so the
+  # fallback target itself must be tool-native. qwen2.5-coder:32b was
   # tried first and does NOT reliably emit the tool-call envelope.)
+  #
+  # claude-sonnet-5 / claude-opus-4-8 (and the gpt- mirrors) deliberately
+  # have NO fallback (2026-07-06 incident, cost.db rows 5383/5385). Those
+  # tiers only receive big-context escalations (>60k tokens) that exceed
+  # the local saturation ceiling -- that is the ONLY reason the router
+  # picks them. When Anthropic ITPM pacing pushed two ~140k-input API-key
+  # requests past claude-proxy's old 360s upstream timeout (now 700s, see
+  # claude_proxy/server.py), the then-configured claude-sonnet-5 ->
+  # local-long fallback re-dispatched a ~100k-token payload to the Ollama
+  # GPU -- a 6-minute cold prefill, twice -- the exact thing the
+  # saturation guard exists to prevent. A request escalated to Claude
+  # BECAUSE it is too big for local must never fall back to local; on
+  # sonnet/opus failure the error surfaces to the client instead.
   fallbacks:
     - claude-code: ["local-long"]
-    - claude-sonnet-5: ["local-long"]
-    - claude-opus-4-8: ["local-long"]
     - gpt-claude-code: ["gpt-local-long"]
-    - gpt-claude-sonnet-5: ["gpt-local-long"]
-    - gpt-claude-opus-4-8: ["gpt-local-long"]
     # Reverse direction: a local-long turn that still fails after the
     # saturation guard (cold-cache prefill slower than request_timeout,
     # Ollama crash/restart mid-task) fails over to Claude instead of
