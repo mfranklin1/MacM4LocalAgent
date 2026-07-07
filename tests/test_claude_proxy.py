@@ -195,5 +195,51 @@ class TestHealthEndpoint(unittest.IsolatedAsyncioTestCase):
         assert data["large_ctx_mode"] in ("passthrough", "apikey")
 
 
+class TestUpstreamTimeout(unittest.TestCase):
+    """Upstream (api.anthropic.com) timeout: default 700s, env-overridable.
+
+    Ordering contract: claude-proxy upstream 700s < LiteLLM
+    request_timeout 750s < client 900s. The old 360s ceiling was shorter
+    than Anthropic's observed ITPM pacing (~6 min to first byte on
+    ~140k-input API-key requests, 2026-07-06) and turned paced-but-
+    successful requests into 500s that tripped the local fallback.
+    """
+
+    def setUp(self) -> None:
+        self._saved = os.environ.pop("CLAUDE_PROXY_UPSTREAM_TIMEOUT", None)
+
+    def tearDown(self) -> None:
+        os.environ.pop("CLAUDE_PROXY_UPSTREAM_TIMEOUT", None)
+        if self._saved is not None:
+            os.environ["CLAUDE_PROXY_UPSTREAM_TIMEOUT"] = self._saved
+
+    def test_default_is_700_read_write_pool(self) -> None:
+        t = srv._upstream_timeout()
+        assert t.read == 700.0
+        assert t.write == 700.0
+        assert t.pool == 700.0
+
+    def test_default_below_litellm_request_timeout(self) -> None:
+        # Must time out BEFORE LiteLLM's request_timeout (750s) so the
+        # error surfaces in-band to a still-connected LiteLLM.
+        assert srv.DEFAULT_UPSTREAM_TIMEOUT < 750.0
+
+    def test_connect_timeout_stays_short(self) -> None:
+        t = srv._upstream_timeout()
+        assert t.connect == 10.0
+
+    def test_env_override_respected(self) -> None:
+        os.environ["CLAUDE_PROXY_UPSTREAM_TIMEOUT"] = "123.5"
+        t = srv._upstream_timeout()
+        assert t.read == 123.5
+        assert t.write == 123.5
+        assert t.pool == 123.5
+
+    def test_env_override_leaves_connect_short(self) -> None:
+        os.environ["CLAUDE_PROXY_UPSTREAM_TIMEOUT"] = "650"
+        t = srv._upstream_timeout()
+        assert t.connect == 10.0
+
+
 if __name__ == "__main__":
     unittest.main()

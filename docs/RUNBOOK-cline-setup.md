@@ -571,7 +571,11 @@ downgrades that turn to haiku and stamps
 (visible in the monitor call log).
 
 **Fable 5 notes:** thinking is always on, so turns can run minutes —
-Cline streams by default and the proxy's upstream timeout is 360s.
+Cline streams by default and the proxy's upstream timeout is 700s
+(`CLAUDE_PROXY_UPSTREAM_TIMEOUT`; the timeout chain is claude-proxy
+700s < LiteLLM `request_timeout` 750s < client 900s, sized so
+Anthropic ITPM pacing on ~140k-input API-key requests — observed to
+hold a request ~6 minutes before success — completes in-band).
 Requires the org to allow 30-day data retention (Anthropic 400s
 otherwise).
 
