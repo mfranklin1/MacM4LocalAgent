@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Windows / Surface Book 3 platform profile** (`config/profiles/surface-book-3.env`,
+  `scripts/windows/*.ps1`, [docs](docs/windows-surface-book.md)): serves
+  Qwen4-35B-A3B (Unsloth `UD-IQ4_XS` / `UD-Q3_K_XL` GGUF) from one
+  llama.cpp CUDA `llama-server`, with the n-gram table read from SSD and
+  experts spilled to RAM to fit 32 GB RAM + a 4-6 GB GPU.
+- **`local-fast` tier** on llama.cpp profiles: same server, thinking off,
+  for non-Cline prompts up to `LOCAL_FAST_MAX` tokens. `LOCAL_FAST_MAX`
+  defaults to 0 (off), so Mac routing is unchanged.
+- `scripts/render_litellm_config.py` replaces the `sed` render in
+  `scripts/40-litellm.sh`. Its Mac output is byte-identical; on
+  `LOCAL_BACKEND=llamacpp` it re-points the local tiers at `llama-server`.
+- claude-proxy reads `~/.claude/.credentials.json` for subscription auth
+  off macOS and skips the keychain call in API-key mode there.
+- CI: a Linux job runs pytest and parse-checks the PowerShell scripts.
+
 ### Fixed
 - **Big-context escalations upgrade to the API-key tier** — the Claude
   subscription throttles input-tokens-per-minute, so a ~100K+ prompt

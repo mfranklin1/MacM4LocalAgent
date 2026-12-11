@@ -90,6 +90,10 @@ def _read_env_file(path: pathlib.Path) -> dict[str, str]:
 
 _ENV = _read_env_file(REPO_ROOT / "config" / "detected.env")
 ROUTE_LONG_MAX = int(_ENV.get("ROUTE_LONG_MAX", "128000"))
+# Non-Cline prompts at or under this size go to `local-fast` (same local
+# model, thinking off) instead of local-long. 0 = no fast tier, which is
+# the Mac profile; platform profiles that define local-fast set it.
+LOCAL_FAST_MAX = int(os.environ.get("LOCAL_FAST_MAX") or _ENV.get("LOCAL_FAST_MAX", "0") or 0)
 
 
 def _control_flag(name: str, default: str = "1") -> bool:
@@ -397,7 +401,17 @@ def _is_local_model_name(model: str | None) -> bool:
     if not isinstance(model, str):
         return False
     canonical = model[len("gpt-"):] if model.startswith("gpt-") else model
-    return canonical in ("local-long", "local-agent") or canonical.startswith("local-coder-")
+    return canonical in ("local-long", "local-fast", "local-agent") or canonical.startswith("local-coder-")
+
+
+def _thinks_natively(model: str | None) -> bool:
+    """True for local-long on profiles whose model thinks by default with
+    no /think switch (Qwen4 via llama.cpp; LOCAL_NATIVE_THINKING=1).
+    local-fast runs the same model with thinking disabled."""
+    if not isinstance(model, str) or not _control_flag("LOCAL_NATIVE_THINKING", "0"):
+        return False
+    canonical = model[len("gpt-"):] if model.startswith("gpt-") else model
+    return canonical == "local-long"
 
 # When OVERGEN_TRACE=1, append a one-line summary to .logs/overgen-trace.log
 # every time a control fires. Used to verify Cursor traffic is being
@@ -834,6 +848,8 @@ def decide_tier(messages: Iterable[dict[str, Any]] | None) -> tuple[str, str, in
                 tokens,
             )
         return ("claude-code", f"tokens {tokens} > {ROUTE_LONG_MAX}", tokens)
+    if 0 < LOCAL_FAST_MAX and tokens <= LOCAL_FAST_MAX:
+        return ("local-fast", f"tokens {tokens} <= {LOCAL_FAST_MAX}", tokens)
     return ("local-long", f"tokens {tokens} <= {ROUTE_LONG_MAX}", tokens)
 
 
@@ -1659,6 +1675,7 @@ class SizeBasedRouter(_LiteLLMCustomLogger):
             if requested.startswith("gpt-") and requested[len("gpt-"):] in (
                 "hybrid-auto",
                 "local-long",
+                "local-fast",
                 "local-agent",
                 "claude-code",
                 "claude-haiku-4-5",
@@ -1889,7 +1906,7 @@ class SizeBasedRouter(_LiteLLMCustomLogger):
             # response. (Claude's floor is set by apply_claude_thinking_params
             # and the guardrails are local-only no-ops, so this only
             # affects local think turns.)
-            if data.get("metadata", {}).get("qwen3_think_injected"):
+            if data.get("metadata", {}).get("qwen3_think_injected") or _thinks_natively(model_name):
                 floor = _local_think_max_tokens()
                 cur = data.get("max_tokens")
                 if not isinstance(cur, int) or cur < floor:

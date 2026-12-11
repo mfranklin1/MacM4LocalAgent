@@ -10,8 +10,12 @@ This workspace runs a hybrid local+cloud LLM setup behind LiteLLM
 
 ## Models exposed
 
-- **local-fast** — MLX, Qwen3-Coder-Next, ≤16k context, ~70 tok/s, free.
-- **local-long** — Ollama + TurboQuant tq3 KV cache, ≤131072 ctx, free.
+- **local-long** — Mac profile: Ollama Qwen3-Coder-Next, ≤131072 ctx, free.
+  Surface Book 3 / Windows profile: Qwen4-35B-A3B on llama.cpp (CUDA),
+  thinking on, ≤32768 ctx, ~6-12 tok/s, free.
+- **local-fast** — Windows profile only: the same llama-server with
+  thinking off, for non-Cline prompts ≤`LOCAL_FAST_MAX` (8192) tokens.
+  See `docs/windows-surface-book.md`.
 - **claude-code** — default Claude tier, currently mapped to **Opus 4.7** ($5 in / $25 out per MTok, 1M context).
 - **claude-haiku-4-5** — pinned to Anthropic Haiku 4.5 ($1/$5 per MTok). Cheapest cloud tier.
 - **claude-sonnet-4-6** — pinned to Anthropic Sonnet 4.6 ($3/$15 per MTok). Mid-tier.
@@ -30,16 +34,16 @@ Is the prompt explicitly tagged at the start?
 
 Else, by content:
 ├─ Architectural / multi-file / deep reasoning ──► claude-code
-├─ ≤16k tokens                                   ──► local-fast
-├─ 16k–128k tokens                               ──► local-long
-└─ >128k tokens                                  ──► claude-code
+├─ ≤LOCAL_FAST_MAX tokens (Windows profile, 8k) ──► local-fast
+├─ ≤ROUTE_LONG_MAX (Mac 128k, Windows 32k)      ──► local-long
+└─ larger                                        ──► claude-code
 ```
 
 ## Worked examples
 
 | Prompt                                              | Tier               | Why                                |
 | --------------------------------------------------- | ------------------ | ---------------------------------- |
-| "Rename `foo` to `bar` in this file."               | local-fast         | tiny, single-file                  |
+| "Rename `foo` to `bar` in this file."               | local-fast (Win) / local-long (Mac) | tiny, single-file  |
 | "Summarize this 60k-token codebase dump."           | local-long         | size only, not architectural       |
 | "Refactor the auth subsystem across 12 services."   | claude-code (Opus) | architectural + multi-file         |
 | "[local] Refactor across multiple files."           | local-long         | absolute opt-out wins              |

@@ -12,6 +12,11 @@ escalates large tasks to Anthropic with configurable billing.
 ![python: 3.11+](https://img.shields.io/badge/python-3.11+-blue)
 ![license: MIT](https://img.shields.io/badge/license-MIT-green)
 
+> **Windows / no Apple Silicon?** The Surface Book 3 profile runs the same
+> router, proxy and dashboard with **Qwen4-35B-A3B on llama.cpp (CUDA)**,
+> a `local-fast` tier with thinking off and a 32K `local-long` tier. See
+> [docs/windows-surface-book.md](docs/windows-surface-book.md).
+
 ## At a glance
 
 ```mermaid

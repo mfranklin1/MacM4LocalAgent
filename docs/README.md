@@ -26,6 +26,8 @@ first for the elevator pitch, then come back here for the details.
 8. [FAQ](faq.md) — short answers to the questions that come up most often.
 9. [Contributing](contributing.md) — how to make changes safely.
 10. [Security](security.md) — what stays on-device, what leaves it.
+11. [Windows / Surface Book 3](windows-surface-book.md) — the llama.cpp +
+    Qwen4 platform profile for machines without Apple Silicon.
 
 ## At-a-glance file map
 

@@ -205,11 +205,14 @@ class TestGetApiKey(unittest.TestCase):
     def setUp(self) -> None:
         _reset_key_cache()
         self._orig_check_output = srv.subprocess.check_output
+        self._orig_has_keychain = srv._HAS_KEYCHAIN
+        srv._HAS_KEYCHAIN = True
         self._orig_env = srv.os.environ.get("ANTHROPIC_API_KEY")
         srv.os.environ.pop("ANTHROPIC_API_KEY", None)
 
     def tearDown(self) -> None:
         srv.subprocess.check_output = self._orig_check_output
+        srv._HAS_KEYCHAIN = self._orig_has_keychain
         if self._orig_env is not None:
             srv.os.environ["ANTHROPIC_API_KEY"] = self._orig_env
         else:
@@ -246,6 +249,49 @@ class TestGetApiKey(unittest.TestCase):
         assert srv._get_api_key() == "sk-ant-cached"
         assert srv._get_api_key() == "sk-ant-cached"
         assert len(calls) == 1  # second read served from cache
+
+    def test_skips_keychain_off_macos(self) -> None:
+        def _boom(*a: object, **kw: object) -> bytes:
+            raise AssertionError("must not shell out to `security` off macOS")
+
+        srv._HAS_KEYCHAIN = False
+        srv.subprocess.check_output = _boom
+        srv.os.environ["ANTHROPIC_API_KEY"] = "sk-ant-win-env"
+        assert srv._get_api_key() == "sk-ant-win-env"
+
+
+class TestSubscriptionTokenOffMacOS(unittest.TestCase):
+    """Windows/Linux have no keychain: subscription mode reads Claude
+    Code's credentials file instead."""
+
+    def setUp(self) -> None:
+        srv._token_cache.update(token=None, expires_at=0.0)
+        self._orig_has_keychain = srv._HAS_KEYCHAIN
+        srv._HAS_KEYCHAIN = False
+        self._orig_override = srv.os.environ.get("CLAUDE_CREDENTIALS_FILE")
+
+    def tearDown(self) -> None:
+        srv._HAS_KEYCHAIN = self._orig_has_keychain
+        srv._token_cache.update(token=None, expires_at=0.0)
+        if self._orig_override is None:
+            srv.os.environ.pop("CLAUDE_CREDENTIALS_FILE", None)
+        else:
+            srv.os.environ["CLAUDE_CREDENTIALS_FILE"] = self._orig_override
+
+    def test_reads_token_from_credentials_file(self) -> None:
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as d:
+            path = srv.pathlib.Path(d) / ".credentials.json"
+            path.write_text(json.dumps({"claudeAiOauth": {"accessToken": "oauth-win"}}))
+            srv.os.environ["CLAUDE_CREDENTIALS_FILE"] = str(path)
+            assert srv._get_subscription_token() == "oauth-win"
+
+    def test_missing_credentials_file_is_a_clear_error(self) -> None:
+        srv.os.environ["CLAUDE_CREDENTIALS_FILE"] = "/nonexistent/.credentials.json"
+        with self.assertRaises(RuntimeError):
+            srv._get_subscription_token()
 
 
 class _FakeResp:
