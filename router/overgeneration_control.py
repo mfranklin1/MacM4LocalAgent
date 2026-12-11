@@ -201,12 +201,14 @@ CLAUDE_THINKING_MAX_TOKENS_FLOOR = 8192
 # sequence in case the model falls back to prose+code in chat mode.
 LOCAL_MODEL_TOKENS = (
     "local-long",
+    "local-fast",
     "local-agent",
     "ollama/",
     "ollama_chat/",
     "openai/mlx-",
     "mlx-community/",
     "qwen3-coder-next",
+    "qwen4",
     "llama3.1",
 )
 

@@ -70,10 +70,10 @@
 </style>
 
 {# ── Extract per-key health state into a namespace so we can reference outside loops ── #}
-{% set ns = namespace(ollama_ok=false,
+{% set ns = namespace(ollama_ok=false, local_name="Ollama", local_port=11434,
                        claude_ok=false, claude_status="DOWN") %}
 {% for ep in data.health %}
-  {% if ep.key == "ollama"       %}{% set ns.ollama_ok = ep.ok %}{% endif %}
+  {% if ep.key in ("ollama", "llamacpp") %}{% set ns.ollama_ok = ep.ok %}{% set ns.local_name = ep.name %}{% set ns.local_port = ep.port %}{% endif %}
   {% if ep.key == "claude_proxy" %}{% set ns.claude_ok = ep.ok %}{% set ns.claude_status = ep.status %}{% endif %}
 {% endfor %}
 
@@ -92,8 +92,8 @@
 {% endif %}
 
 {% if not ns.ollama_ok %}
-  {% set _ = anomalies.append({"kind":"crit","title":"LOCAL-LONG (OLLAMA) DOWN",
-    "desc":"Ollama :11434 is " ~ "not reachable" ~ ". Local routing is broken — traffic may fall through to Claude API."}) %}
+  {% set _ = anomalies.append({"kind":"crit","title":"LOCAL-LONG (" ~ ns.local_name|upper ~ ") DOWN",
+    "desc":ns.local_name ~ " :" ~ ns.local_port ~ " is not reachable. Local routing is broken — traffic may fall through to Claude API."}) %}
 {% endif %}
 
 {% if not ns.claude_ok %}
@@ -158,9 +158,9 @@
         <span class="rn rn-router">route_by_size.py :4000</span>
         <span class="rn-arrow">──▶</span>
         {% if ns.ollama_ok %}
-          <span class="rn rn-local">Ollama :11434</span>
+          <span class="rn rn-local">{{ ns.local_name }} :{{ ns.local_port }}</span>
         {% else %}
-          <span class="rn rn-dead">Ollama :11434 ✕</span>
+          <span class="rn rn-dead">{{ ns.local_name }} :{{ ns.local_port }} ✕</span>
         {% endif %}
       </div>
       <div class="route-path" style="margin-top:2px;">

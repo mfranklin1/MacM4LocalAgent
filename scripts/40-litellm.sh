@@ -35,18 +35,12 @@ if [[ ! -f "$TEMPLATE" ]]; then
 fi
 
 # The actually-used config gets the resolved Ollama tag from detected.env
-# so renames in the backend don't strand the proxy.
+# so renames in the backend don't strand the proxy. The renderer is shared
+# with scripts/windows/install.ps1; for LOCAL_BACKEND=ollama (this Mac
+# profile) it is the same placeholder substitution the old sed call did.
 RENDERED="$REPO_ROOT/config/litellm-config.rendered.yaml"
 : "${LOCAL_LONG_CTX:?LOCAL_LONG_CTX missing from detected.env; rerun make detect}"
-# TURBO_MODEL_LOCAL_DIR is optional — only needed when TURBO_ENABLED=1.
-# Default to a sensible path under the repo's models/ directory so the
-# rendered config is syntactically valid even before the turbo model is downloaded.
-TURBO_MODEL_LOCAL_DIR="${TURBO_MODEL_LOCAL_DIR:-$HOME/Documents/GitHub/MacM4LocalAgent/models/mlx-community_Qwen2.5-Coder-32B-Instruct-4bit}"
-sed -e "s|@@OLLAMA_TAG@@|$OLLAMA_TAG|g" \
-    -e "s|@@LOCAL_LONG_CTX@@|$LOCAL_LONG_CTX|g" \
-    -e "s|@@OLLAMA_PORT@@|$OLLAMA_PORT|g" \
-    -e "s|@@TURBO_MODEL_LOCAL_DIR@@|${TURBO_MODEL_LOCAL_DIR}|g" \
-    "$TEMPLATE" > "$RENDERED"
+python "$REPO_ROOT/scripts/render_litellm_config.py" --out "$RENDERED"
 log "rendered config: $RENDERED"
 
 # LiteLLM's callback loader resolves dotted module paths relative to the

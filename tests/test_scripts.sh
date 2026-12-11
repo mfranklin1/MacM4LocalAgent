@@ -48,5 +48,16 @@ for p in "$REPO_ROOT"/launchd/*.plist; do
   if grep -q '@@REPO_ROOT@@' "$p"; then ok "placeholder @@REPO_ROOT@@ in ${p##*/}"; else fail "no @@REPO_ROOT@@ in ${p##*/}"; fi
 done
 
+# 6) Windows profile scripts parse (pwsh ships on GitHub's macOS and Linux runners).
+if command -v pwsh >/dev/null 2>&1; then
+  for f in "$REPO_ROOT"/scripts/windows/*.ps1; do
+    if pwsh -NoProfile -Command "\$e=\$null; [void][System.Management.Automation.Language.Parser]::ParseFile('$f',[ref]\$null,[ref]\$e); exit \$e.Count" >/dev/null 2>&1; then
+      ok "powershell: ${f#$REPO_ROOT/}"
+    else
+      fail "powershell: ${f#$REPO_ROOT/}"
+    fi
+  done
+fi
+
 echo "  pass=$PASS fail=$FAIL"
 [[ "$FAIL" -eq 0 ]]

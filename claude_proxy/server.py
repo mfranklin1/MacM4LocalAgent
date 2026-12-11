@@ -129,11 +129,13 @@ def _upstream_timeout() -> httpx.Timeout:
 
 # ── subscription token cache ─────────────────────────────────────────────────
 _token_cache: dict[str, Any] = {"token": None, "expires_at": 0.0}
+_HAS_KEYCHAIN = sys.platform == "darwin"
 _TOKEN_TTL = 30.0  # seconds
 
 
 def _get_subscription_token() -> str:
-    """Read the claude.ai OAuth access token from the macOS keychain.
+    """Read the claude.ai OAuth access token from the macOS keychain, or
+    from Claude Code's credentials file on Windows/Linux.
 
     Caches the result for _TOKEN_TTL seconds to avoid a subprocess call on
     every request while still picking up rotated tokens promptly.
@@ -145,11 +147,14 @@ def _get_subscription_token() -> str:
         return _token_cache["token"]  # type: ignore[return-value]
 
     try:
-        raw = subprocess.check_output(
-            ["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
-            stderr=subprocess.DEVNULL,
-            timeout=5,
-        ).decode().strip()
+        if _HAS_KEYCHAIN:
+            raw = subprocess.check_output(
+                ["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            ).decode().strip()
+        else:
+            raw = _credentials_file().read_text(encoding="utf-8")
         data = json.loads(raw)
         oauth = data.get("claudeAiOauth") or {}
         token = oauth.get("accessToken", "")
@@ -160,8 +165,15 @@ def _get_subscription_token() -> str:
         return token
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError("keychain read timed out") from exc
-    except (subprocess.CalledProcessError, json.JSONDecodeError, KeyError) as exc:
+    except (subprocess.CalledProcessError, OSError, json.JSONDecodeError, KeyError) as exc:
         raise RuntimeError(f"failed to read subscription token from keychain: {exc}") from exc
+
+
+def _credentials_file() -> pathlib.Path:
+    """Where Claude Code keeps its login on Windows and Linux (macOS uses
+    the keychain). CLAUDE_CREDENTIALS_FILE overrides it."""
+    override = os.environ.get("CLAUDE_CREDENTIALS_FILE", "").strip()
+    return pathlib.Path(override) if override else pathlib.Path.home() / ".claude" / ".credentials.json"
 
 
 # ── Anthropic API key (keychain) ─────────────────────────────────────────────
@@ -188,6 +200,8 @@ def _get_api_key() -> str | None:
         return _api_key_cache["key"] or None
     key = ""
     try:
+        if not _HAS_KEYCHAIN:
+            raise OSError("no macOS keychain")
         key = subprocess.check_output(
             ["security", "find-generic-password",
              "-a", os.environ.get("USER", ""), "-s", _API_KEY_SERVICE, "-w"],

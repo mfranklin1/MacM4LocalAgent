@@ -41,10 +41,22 @@ GORTEX_PID_FILE: pathlib.Path = pathlib.Path.home() / ".gortex" / "cache" / "dae
 # "running now" — before it lands in cost.db, which only happens on success.
 ACTIVE_PATH: pathlib.Path = pathlib.Path(__file__).resolve().parents[1] / ".logs" / "active.json"
 
+def _local_backend_endpoint() -> dict[str, Any]:
+    """Ollama on the Mac profile; llama-server on LOCAL_BACKEND=llamacpp
+    profiles (config/profiles/*.env)."""
+    from router.llamacpp_backend import merged_env
+
+    env = merged_env()
+    if env.get("LOCAL_BACKEND") == "llamacpp":
+        port = int(env.get("LLAMACPP_PORT") or 8080)
+        return {"key": "llamacpp", "name": "llama.cpp", "port": port, "path": "/health"}
+    return {"key": "ollama", "name": "Ollama", "port": 11434, "path": "/api/version"}
+
+
 # Endpoints to health-check. The dashboard itself (:4001) is omitted —
 # it's always reachable if we're generating this response.
 ENDPOINTS: list[dict[str, Any]] = [
-    {"key": "ollama",       "name": "Ollama",        "port": 11434, "path": "/api/version"},
+    _local_backend_endpoint(),
     # LiteLLM's plain `/health` fires a live test completion against every
     # configured model deployment (all local models AND all Claude aliases)
     # on every single call. Polled every 3s by /monitor/_live, that turns an

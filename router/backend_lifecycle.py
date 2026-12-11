@@ -144,7 +144,7 @@ def _backend_start_command(
     """Return the subprocess argv required to start a backend of the given kind.
 
     Args:
-        kind: One of ``"mlx"``, ``"ollama"``, or ``"mlx-turbo"``.
+        kind: One of ``"mlx"``, ``"ollama"``, ``"mlx-turbo"`` or ``"llamacpp"``.
         port: Port number the backend should listen on.
         model: Model tag / name (used by ollama).
         model_path: Filesystem path to the model (used by mlx / mlx-turbo).
@@ -178,6 +178,16 @@ def _backend_start_command(
             "ollama",
             "serve",
         ]
+
+    if kind == "llamacpp":
+        from router.llamacpp_backend import build_llama_server_argv, merged_env
+
+        env = merged_env()
+        env["LLAMACPP_PORT"] = str(port)
+        env["LOCAL_LONG_CTX"] = str(max_context)
+        if model_path:
+            env["LOCAL_MODEL_FILE"] = model_path
+        return build_llama_server_argv(env)
 
     if kind == "mlx-turbo":
         cmd = [
