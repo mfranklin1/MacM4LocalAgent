@@ -33,6 +33,18 @@ MAC_ENV = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _no_profile_env_vars(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Real env vars win over detected.env in merged_env(), and other tests
+    # (via scripts/run_litellm.py) copy the host's detected.env into
+    # os.environ -- so clear them to test the profile files in isolation.
+    import os
+
+    for key in list(os.environ):
+        if key.startswith(("LOCAL_", "LLAMACPP_")):
+            monkeypatch.delenv(key)
+
+
 def _surface_env(**overrides: str) -> dict[str, str]:
     env = render_mod.build_env(lb.read_env_file(SURFACE_PROFILE), {"HOME": "/home/test"})
     env["LOCAL_MODEL_FILE"] = r"C:\models\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"

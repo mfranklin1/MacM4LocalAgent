@@ -188,16 +188,14 @@ def test_near_tier_boundary_band() -> None:
 
 # ---- decide_tier --------------------------------------------------------------
 
-def test_decide_tier_routes_small_to_long(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("router.route_by_size.LOCAL_FAST_MAX", 0)
+def test_decide_tier_routes_small_to_long() -> None:
     msgs = [{"role": "user", "content": "what does this regex do?"}]
     model, reason, tokens = decide_tier(msgs)
     assert model == "local-long"
     assert tokens <= ROUTE_LONG_MAX
 
 
-def test_decide_tier_routes_medium_to_long(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("router.route_by_size.LOCAL_FAST_MAX", 0)
+def test_decide_tier_routes_medium_to_long() -> None:
     # Heuristic must land comfortably below the long-tier boundary so the
     # tiktoken-accurate path doesn't kick in.
     target_tokens = int(ROUTE_LONG_MAX * 0.5)
