@@ -209,7 +209,9 @@ foreach ($name in @('router', 'cost')) {
 & $VenvPython (Join-Path $RepoRoot 'scripts\render_litellm_config.py')
 if ($LASTEXITCODE -ne 0) { throw 'config render failed' }
 $env:PYTHONPATH = $RepoRoot
-& $VenvPython -c 'from router.route_by_size import proxy_handler_instance; print("router ok")'
+# No double quotes in the code: Windows PowerShell 5.1 strips them from
+# native-command arguments.
+& $VenvPython -c 'from router.route_by_size import proxy_handler_instance'
 if ($LASTEXITCODE -ne 0) { throw 'router import failed' }
 
 Write-Host ''
