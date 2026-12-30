@@ -12,7 +12,7 @@ This workspace runs a hybrid local+cloud LLM setup behind LiteLLM
 
 - **local-long** — Mac profile: Ollama Qwen3-Coder-Next, ≤131072 ctx, free.
   Surface Book 3 / Windows profile: Qwen4-35B-A3B on llama.cpp (CUDA),
-  thinking on, ≤32768 ctx, ~6-12 tok/s, free.
+  thinking on, ≤32768 ctx, ~8-14 tok/s (estimate), free.
 - **local-fast** — Windows profile only: the same llama-server with
   thinking off, for non-Cline prompts ≤`LOCAL_FAST_MAX` (8192) tokens.
   See `docs/windows-surface-book.md`.

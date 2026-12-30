@@ -167,7 +167,6 @@ def test_llama_server_argv_for_surface_profile() -> None:
     assert argv[argv.index("--alias") + 1] == "qwen4-35b-a3b"
     assert argv[argv.index("--host") + 1] == "127.0.0.1"
     assert "--cache-type-k q8_0" in joined and "--cache-type-v q8_0" in joined
-    assert "--override-tensor per_layer_token_embd=CPU" in joined
     assert "--lazy-mode on" in joined
     assert "--jinja" in argv
     assert argv[argv.index("--threads") + 1] == "4"
@@ -182,6 +181,34 @@ def test_llama_server_argv_optional_flags() -> None:
     assert argv[argv.index("--spec-draft-n-max") + 1] == "1"
     assert "--lazy-mode" not in argv
     assert argv[-4:] == ["--n-cpu-moe", "40", "--moe-cache-mib", "1024"]
+
+
+@pytest.mark.parametrize("vram_mb", ["", "0", "4096", "6144"])
+def test_llama_server_argv_never_sets_tensor_override(vram_mb: str) -> None:
+    # llama.cpp's --fit aborts when any tensor override is set and then
+    # loads every layer onto the GPU (~18.7 GB for UD-Q3_K_XL).
+    argv = lb.build_llama_server_argv(_surface_env(GPU_VRAM_MB=vram_mb))
+    assert "--override-tensor" not in argv and "-ot" not in argv
+
+
+def test_small_gpu_gets_explicit_placement() -> None:
+    argv = lb.build_llama_server_argv(_surface_env(GPU_VRAM_MB="4096"))
+    assert argv[-8:] == ["--fit", "off", "--n-gpu-layers", "99", "--n-cpu-moe", "40", "--ubatch-size", "256"]
+
+
+@pytest.mark.parametrize("vram_mb", ["", "0", "6144", "8192"])
+def test_other_gpus_keep_auto_fit(vram_mb: str) -> None:
+    argv = lb.build_llama_server_argv(_surface_env(GPU_VRAM_MB=vram_mb))
+    assert "--fit" not in argv and "--n-gpu-layers" not in argv
+
+
+def test_small_gpu_placement_yields_to_extra_args() -> None:
+    own = lb.build_llama_server_argv(
+        _surface_env(GPU_VRAM_MB="4096", LLAMACPP_EXTRA_ARGS="--fit off -ngl 30 --n-cpu-moe 40"))
+    assert own.count("--fit") == 1 and "--n-gpu-layers" not in own
+    # A non-placement flag keeps the placement and comes last, so it wins.
+    ub = lb.build_llama_server_argv(_surface_env(GPU_VRAM_MB="4096", LLAMACPP_EXTRA_ARGS="--ubatch-size 128"))
+    assert "--n-cpu-moe" in ub and ub[-2:] == ["--ubatch-size", "128"]
 
 
 def test_llama_server_argv_requires_model_file() -> None:

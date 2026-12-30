@@ -22,8 +22,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - claude-proxy reads `~/.claude/.credentials.json` for subscription auth
   off macOS and skips the keychain call in API-key mode there.
 - CI: a Linux job runs pytest and parse-checks the PowerShell scripts.
+- CI: a Windows job installs, starts, queries and stops the stack under
+  Windows PowerShell 5.1 with the default US text encoding.
 
 ### Fixed
+- **Surface Book 3 profile could not install or start** (GTX 1650, 4 GB):
+  - `install.ps1` failed its last step in Windows PowerShell 5.1, which
+    strips double quotes from native-command arguments.
+  - llama-server got a tensor override that makes `--fit` abort and load the
+    whole model onto the GPU. The override is gone, and GPUs under 6 GB get
+    explicit placement flags that fit in 4 GB.
+  - `start.ps1` passed the whole command line as the executable path in
+    Windows PowerShell 5.1.
+  - LiteLLM crashed printing its banner when output was redirected under
+    the cp1252 code page.
+  - `docs/windows-surface-book.md` had a manual fallback and tuning tips that
+    do not fit in 4 GB, and prefill estimates that were too high.
 - **Big-context escalations upgrade to the API-key tier** — the Claude
   subscription throttles input-tokens-per-minute, so a ~100K+ prompt
   (saturation escalation or retry-rescue of a full-window turn) never got

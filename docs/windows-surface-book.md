@@ -26,15 +26,24 @@ a mixture-of-experts model: 35B parameters with about 3B active per token,
 plus a 20B n-gram "engram" table and a 2B MTP head. Two properties make it
 practical on a 32 GB laptop with a 4-6 GB GPU:
 
-- **The engram table stays on SSD.** llama.cpp's
-  `--lazy-mode on -ot per_layer_token_embd=CPU` reads table rows from the
-  mmapped file per token. In a measured test this cut process RSS from
+- **The engram table stays on SSD.** llama.cpp's `--lazy-mode on` reads
+  table rows from the mmapped file per token. In a measured test this cut process RSS from
   14.7 GiB to 1.3 GiB at no decode cost. Keep the GGUF on the internal
   NVMe SSD.
 - **Only 8 of 256 experts fire per token**, so leaving the experts in
   system RAM costs far less than it would for a dense model.
-  `llama-server`'s default `--fit` keeps the attention and shared layers
-  in VRAM and spills experts to RAM automatically.
+
+How the layers are placed depends on the GPU:
+
+- **6 GB and up:** `llama-server`'s default `--fit` puts every layer on the
+  GPU and spills experts to RAM.
+- **4 GB (GTX 1650):** the launcher passes `--fit off --n-gpu-layers 99
+  --n-cpu-moe 40 --ubatch-size 256`. `--fit` reserves 1 GiB of VRAM, which on
+  this card would leave about half the layers on the CPU.
+
+Do not add `-ot per_layer_token_embd=CPU`, which many Qwen4 guides include.
+Any tensor override makes `--fit` abort, and llama.cpp then tries to load
+all ~18.7 GB onto the GPU.
 
 Unsloth's numbers for the quants that fit (memory = weights resident with
 the engram on disk; KLD = mean divergence from BF16, lower is better):
@@ -54,23 +63,30 @@ here.
 
 ### Realistic speed and context on this laptop
 
-These are **estimates**, not measurements; nobody has benchmarked this
-model on a Surface Book 3 yet. Run `status.ps1 -Smoke` and read
-`.logs\llama-server.err.log` for real numbers.
+The Surface Book rows are **estimates**: nobody has published a run of this
+model on a Surface Book 3. Run `status.ps1 -Smoke` and read
+`.logs\llama-server.err.log` for real numbers. The other rows are published
+measurements on similar hardware.
 
-- **Decode: ~6-12 tok/s** on the 1660 Ti, ~5-10 tok/s on the 1650.
-  Each token reads about 1B routed-expert parameters (~0.6 GB at
-  4-bit) from LPDDR4x-3733 (≈60 GB/s peak). The 4-core 15-25 W CPU and
-  per-layer CPU/GPU hand-offs, not memory size, set the limit.
-- **Prefill: ~80-250 tok/s.** A 2K-token prompt is ~10-25 s; a 25K-token
-  Cline turn is ~2-5 minutes cold. The prompt cache makes follow-up turns
+| Machine | Decode | Prefill |
+| --- | --- | --- |
+| Surface Book 3 13.5", GTX 1650 Max-Q (**estimate**) | ~8-14 tok/s | ~40-100 tok/s |
+| Surface Book 3 15", GTX 1660 Ti Max-Q (**estimate**) | ~10-18 tok/s | ~50-120 tok/s |
+| [Desktop GTX 1650, i7-8086K, UD-Q4_K_M](https://insiderllm.com/guides/qwen-4-35b-4gb-gpu-cpu-only/) (measured) | 17.4 tok/s | 114 tok/s |
+| [GTX 1660 Super, Ryzen 5 5600, UD-Q4_K_M](https://localusecases.com/use-cases/a-local-coding-agent-on-qwen4-35b-a3b-with-a-6-gb-gtx-1660/) (measured) | 20-27 tok/s | not reported |
+
+- **The CPU sets the limit.** The experts run on a 4-core, 15 W i7-1065G7,
+  which reviewers measured at
+  [~1.25 GHz](https://www.notebookcheck.net/Surface-Book-3-13-5-review-Microsoft-convertible-is-slowly-getting-old.477543.0.html)
+  to [~1.9 GHz](https://laptopmedia.com/review/microsoft-surface-book-3-13-5-review-a-rarely-seen-abomination-that-deserves-your-attention/)
+  under sustained load. That is why the estimates sit below the desktops.
+- **Cold prompts are slow.** At 40-100 tok/s, 2K tokens take ~20-50 s and a
+  25K-token Cline turn ~4-10 minutes. The prompt cache makes follow-up turns
   in the same conversation much cheaper.
-- **Context: 32K configured, 64K possible.** The KV cache is small
-  (~20 KB/token at f16, ~10 KB/token at q8_0, because only 10 of 40
-  layers are full attention), so 64K costs well under 1 GB. Prefill time
-  is the real limit. Above `ROUTE_LONG_MAX` (32K) the router escalates to
-  Claude, and the saturation guard escalates Cline tasks at ~25K. The
-  model's native 1M context is irrelevant on this hardware.
+- **Context: 32K configured, 8-16K comfortable.** Above `ROUTE_LONG_MAX`
+  (32K) the router escalates to Claude, and the saturation guard escalates
+  Cline tasks at ~25K. Below ~43 tok/s of prefill, a cold 32K prompt
+  exceeds LiteLLM's 750 s `request_timeout` and falls back to Claude.
 - **Cold start:** the first request after `start.ps1` pages ~20 GB in from
   SSD and can take a few minutes.
 
@@ -125,12 +141,27 @@ Register-ScheduledTask -TaskName MacM4LocalAgent -Action $a -Trigger (New-Schedu
 
 | Key | Default | Notes |
 | --- | --- | --- |
-| `LOCAL_LONG_CTX` / `ROUTE_LONG_MAX` | 32768 | Keep equal. 65536 fits in memory but means ~5-10 min cold prefills. |
+| `LOCAL_LONG_CTX` / `ROUTE_LONG_MAX` | 32768 | Keep equal. 16384 frees ~225 MiB of VRAM and keeps cold prompts under ~7 minutes. 65536 does not fit on 4 GB. |
 | `LOCAL_FAST_MAX` | 8192 | Non-Cline prompts up to this size use `local-fast` (thinking off). 0 disables the tier. |
 | `LLAMACPP_THREADS` | 4 | Physical cores. Try 8 only if `status.ps1 -Smoke` gets faster. |
-| `LLAMACPP_MTP_DRAFT` | 0 | Try 1 (MTP speculative decoding). It helped 1.1-1.3x on large GPUs; untested with experts on a laptop CPU. |
-| `LLAMACPP_EXTRA_ARGS` | empty | For example `--moe-cache-mib 1024` (GPU cache for hot CPU experts) if VRAM has headroom, or `--fit off -ngl 99 --n-cpu-moe 40` for manual placement. |
-| `LLAMACPP_KV_CACHE_TYPE` | q8_0 | f16 doubles the KV cache size, which is still small. |
+| `LLAMACPP_MTP_DRAFT` | 0 | Leave at 0 on 4 GB: MTP speculative decoding needs ~900 MB more VRAM. On 6 GB, 1 is worth a try. |
+| `LLAMACPP_EXTRA_ARGS` | empty | Added last, so it overrides the launcher's flags. See the 4 GB table below. On 6 GB, `--moe-cache-mib 1024` (GPU cache for hot experts) is worth a try; it does not fit on 4 GB. |
+| `LLAMACPP_KV_CACHE_TYPE` | q8_0 | Leave as is on 4 GB. f16 adds ~375 MiB at 32K. |
+
+### If a 4 GB GPU runs out of memory
+
+Windows leaves about
+[3,295 MiB free](https://github.com/ggml-org/llama.cpp/issues/29164) on a
+GTX 1650 Max-Q. Close browsers and other apps that use the NVIDIA GPU first,
+then step down this table. The numbers are llama.cpp's own estimates for
+`UD-Q3_K_XL` with all experts in RAM.
+
+| Setting in `detected.env` | GPU memory needed |
+| --- | --- |
+| Default (32K context, `--ubatch-size 256`) | 3,089 MiB |
+| `LLAMACPP_EXTRA_ARGS="--ubatch-size 128"` (slower prefill) | 2,948 MiB |
+| `LOCAL_LONG_CTX=16384` and `ROUTE_LONG_MAX=16384` | 2,864 MiB |
+| llama.cpp's default `--ubatch-size 512` | 3,361 MiB, does not fit |
 
 Practical tips: stay plugged in, use the **Best performance** power mode,
 and keep the screen docked. The GTX GPU is in the keyboard base, and

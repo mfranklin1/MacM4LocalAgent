@@ -5,8 +5,8 @@ set ``LOCAL_BACKEND=llamacpp`` in config/detected.env (e.g. the Surface
 Book 3 profile in config/profiles/surface-book-3.env) serve them from a
 single ``llama-server`` process instead, because Qwen4-35B-A3B on a
 4-6 GB NVIDIA GPU needs llama.cpp-only placement controls: MoE experts in
-system RAM, the 20B n-gram "engram" table read lazily from SSD, and
-auto-fit of the dense layers into VRAM.
+system RAM, the 20B n-gram "engram" table read lazily from SSD, and the
+dense layers in VRAM (auto-fit on 6 GB and up, explicit on 4 GB).
 
 ``build_llama_server_argv`` is the single source of truth for the server
 command line. scripts/windows/start.ps1, router.backend_lifecycle and the
@@ -37,6 +37,22 @@ DEFAULT_MODEL_ID = "qwen4-35b-a3b"
 # Qwen4 model-card sampling for thinking mode (the local-long default).
 # local-fast overrides these per request with the non-thinking values.
 _THINKING_SAMPLING = ("--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0.0")
+
+# Below this much VRAM, place layers explicitly instead of using --fit.
+# --fit keeps 1 GiB free, which on a 4 GB card (~3.3 GiB free on Windows)
+# leaves about half the layers on the CPU. Same threshold as the quant
+# choice in scripts/windows/install.ps1.
+SMALL_GPU_BELOW_MB = 5800
+# Every layer on the GPU, all 40 layers of experts in RAM. With UD-Q3_K_XL at
+# 32K context this needs ~3.1 GiB; the default micro-batch of 512 needs
+# ~3.4 GiB and does not fit.
+_SMALL_GPU_PLACEMENT = (
+    "--fit", "off", "--n-gpu-layers", "99", "--n-cpu-moe", "40", "--ubatch-size", "256",
+)
+_PLACEMENT_FLAGS = frozenset({
+    "-fit", "--fit", "-ngl", "--gpu-layers", "--n-gpu-layers",
+    "-cmoe", "--cpu-moe", "-ncmoe", "--n-cpu-moe", "-ot", "--override-tensor",
+})
 
 
 def read_env_file(path: pathlib.Path = DETECTED_ENV) -> dict[str, str]:
@@ -110,21 +126,21 @@ def build_llama_server_argv(env: Mapping[str, str]) -> list[str]:
 
     # Keep the n-gram embedding table on SSD (read per token via mmap)
     # instead of resident in RAM: ~11.5 GB saved for the IQ4_NL table.
+    # Do not add `--override-tensor per_layer_token_embd=CPU`, as many guides
+    # do: lazy mode already keeps the table off the GPU, and any tensor
+    # override makes --fit abort and load every layer onto the GPU.
     if _flag(env, "LLAMACPP_ENGRAM_ON_DISK", "1"):
-        argv += [
-            "--load-mode", "mmap",
-            "--lazy-mode", "on",
-            "--override-tensor", "per_layer_token_embd=CPU",
-        ]
+        argv += ["--load-mode", "mmap", "--lazy-mode", "on"]
 
     mtp = _int(env, "LLAMACPP_MTP_DRAFT", 0)
     if mtp > 0:
         argv += ["--spec-type", "draft-mtp", "--spec-draft-n-max", str(mtp)]
 
-    extra = str(env.get("LLAMACPP_EXTRA_ARGS", "")).strip()
-    if extra:
-        argv += shlex.split(extra, posix=os.name != "nt")
-    return argv
+    extra = shlex.split(str(env.get("LLAMACPP_EXTRA_ARGS", "")).strip(), posix=os.name != "nt")
+    if 0 < _int(env, "GPU_VRAM_MB", 0) < SMALL_GPU_BELOW_MB and _PLACEMENT_FLAGS.isdisjoint(extra):
+        argv += _SMALL_GPU_PLACEMENT
+    # Last, so a repeated flag such as --ubatch-size overrides ours.
+    return argv + extra
 
 
 def health_url(env: Mapping[str, str]) -> str:

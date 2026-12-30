@@ -81,3 +81,24 @@ jobs:
             if ($e.Count) { $bad++; Write-Error "$($f.Name): $($e[0].Message)" }
           }
           exit $bad
+
+  # Runs the real install/start/status/stop scripts. `shell: powershell` is
+  # Windows PowerShell 5.1, what a stock Windows laptop uses; `pwsh` would
+  # hide 5.1-only behaviour.
+  test-windows:
+    name: tests (Windows PowerShell 5.1)
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          version: latest
+
+      - name: Install, start, chat, stop
+        shell: powershell
+        run: .\tests\windows\e2e.ps1

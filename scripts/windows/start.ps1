@@ -27,6 +27,9 @@ if (-not (Test-Path $rendered)) { throw "config\litellm-config.rendered.yaml mis
 
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 $env:PYTHONPATH = $RepoRoot
+# Redirected output defaults to the ANSI code page (cp1252 on US Windows),
+# where LiteLLM's Unicode startup banner raises UnicodeEncodeError and exits.
+$env:PYTHONUTF8 = '1'
 foreach ($k in @('CLAUDE_AUTH_MODE')) { if ($cfg.Contains($k)) { Set-Item "env:$k" $cfg[$k] } }
 
 function Invoke-BackgroundService([string]$Name, [string]$Exe, [string[]]$ArgList, [string]$HealthUrl) {
@@ -56,7 +59,9 @@ function Wait-Http([string]$Name, [string]$Url, [int]$TimeoutSec) {
 if ($cfg['LOCAL_BACKEND'] -eq 'llamacpp' -and -not $NoLlama) {
     $json = & $VenvPython -m router.llamacpp_backend --print-json
     if ($LASTEXITCODE -ne 0) { throw 'could not build llama-server command (is LOCAL_MODEL_FILE set in detected.env?)' }
-    $argv = @($json | ConvertFrom-Json)
+    # Assign before use: in Windows PowerShell 5.1, ConvertFrom-Json emits an
+    # array as one object, so @($json | ConvertFrom-Json) would nest it.
+    $argv = ConvertFrom-Json $json
     $port = $cfg['LLAMACPP_PORT']
     Invoke-BackgroundService 'llama-server' $argv[0] $argv[1..($argv.Count - 1)] "http://127.0.0.1:$port/health"
     [void](Wait-Http 'llama-server' "http://127.0.0.1:$port/health" $LoadTimeoutSec)
